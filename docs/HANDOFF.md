@@ -2,60 +2,49 @@
 
 ## 1. 当前阶段与状态
 
-- **当前所处阶段**：`Phase 1（脚手架、双时间戳存储与官方数据管道）` — Checkpoint 已通过，已合入 `main`
-- **工作分支**：`main`（标签 `v0.1-phase1`）
-- **更新时间（UTC）**：`2026-12-19 12:52Z`
+- **当前所处阶段**：`Phase 2（确定性金融与临界态计算内核）` — Checkpoint 已通过，已合入 `main`
+- **工作分支**：`main`（轻量标签 `v0.2-phase2`）
+- **更新时间（UTC）**：`2026-12-19 15:22Z`
 - **人工 Checkpoint 状态**：`已通过`
 
-## 2. 数据库 Schema 与规范单位（v1.0.0）
+## 2. 数据库 Schema 与存储增量（v1.0.0，零 DDL 变更）
 
-- 文件：`src/storage/schema.sql`（详见 `docs/migrations/001_initial_schema.md`）
-- 6 张核心表：`raw_series`（PK `(series_id, observation_date, release_timestamp)`）、`bsadf_critical_values`、`criticality_signals`、`facts_snapshots`、`macro_theses`、`mcp_audit_logs`
-- 统一单位：美元余额/成交/拍卖 → `USD_MILLIONS`（`WALCL`/`WDTGAL`/`WRESBAL`/`DTS_TGA` ×1；`RRPONTSYD` ×1000；NY Fed Repo/SOMA 与 Treasury Auctions 原始 USD ×1e-6）；利率 → `PERCENT`；原单位存 `metadata.raw_unit`
-- 防穿越时钟：H.4.1 周四 16:30 ET、H.10（`DTWEXBGS`）次周一 16:15 ET、OFR FSI T+2 工作日 17:00 ET、CFTC 当周五 15:30 ET（均经 `America/New_York` 节假日顺延转 UTC）
+- 文件：`src/storage/schema.sql`（6 张核心表未修改：`raw_series`、`bsadf_critical_values`、`criticality_signals`、`facts_snapshots`、`macro_theses`、`mcp_audit_logs`）
+- `src/storage/db.py` 新增方法：`upsert_bsadf_critical_values()`、`query_latest_bsadf_cv()`、`upsert_criticality_signals()`、`query_criticality_history()`、`upsert_facts_snapshot()`、`get_latest_facts_snapshot()`
+- `src/ingestion/nyfed_markets.py` 新增：`_aggregate_repo_operations()`（修复空 `operationId` 同日多场 SRF 加总）、`fetch_repo_operations_range()`、`fetch_reference_rate_range()`
+- 配置：`src/config/criticality_profiles.yaml` 已补齐 `tc_horizon_frac`（`US10Y=0.15`，其余 `0.20`）与 `tc_horizon_max_days`（`QQQ=60`、`GOLD=75`、`US10Y=45`、`BTC=90`）
 
-## 3. 核心模块与公开接口签名
+## 3. Phase 2 `src/analytics/` 模块与公开接口
 
-- `src/config/settings.py`: `Settings(BaseSettings)`（无 IBKR 配置）
-- `src/config/series_registry.py`: `FRED_SERIES_REGISTRY`, `normalize_value()`, `assert_allowed_net_liquidity_series()`, `load_criticality_profiles()`
-- `src/config/criticality_profiles.yaml`: QQQ / GOLD / US10Y / BTC 差异化 LPPLS & BSADF 参数矩阵
-- `src/storage/models.py`: `parse_optional_float()`, `ensure_utc_timestamp()`, 6 张表 Pydantic v2 模型
-- `src/storage/db.py`: `MacroFlowDB.init_schema()`, `upsert_raw_series()`, `query_pit()`, `query_wednesday_net_liquidity_alignment()`, `export_table_to_parquet()`
-- `src/ingestion/base.py`: `compute_release_timestamp()`, `TokenBucketRateLimiter`, `BaseIngestor`
-- `src/ingestion/fred_alfred.py`: `FredAlfredIngestor.fetch_series()`, `fetch_net_liquidity_components()`, `fetch_all_core()`
-- `src/ingestion/nyfed_markets.py`: `NyFedMarketsIngestor.fetch_reference_rate()`, `fetch_repo_operations()`, `fetch_soma_summary()`, `fetch_acm_10y()`, `fetch_rde_monthly()`
-- `src/ingestion/treasury_fiscal.py`: `TreasuryFiscalIngestor.fetch_dts_tga()`, `fetch_auctions()`
-- `src/ingestion/ofr_fed_ebp.py`: `OfrFedEbpIngestor.fetch_ofr_stfm()`, `fetch_ofr_fsi()`, `fetch_fed_ebp()`
-- `src/ingestion/cftc_soda.py`: `CftcSodaIngestor.fetch_dataset()`（覆盖 4 个 SODA 端点）
-- `src/ingestion/adapters/futures_provider.py`: `FuturesQuoteProvider`, `MockFuturesProvider`, `CMESettlementProvider`, `DatabentoProvider`
-- `src/ingestion/adapters/market_prices.py`: `MarketPricesAdapter.fetch_equity_daily()`, `fetch_btc_daily()`, `resolve_us10y_series_id()`
-- `src/ingestion/pipeline.py`: `run_phase1_ingestion(days=30)`
+- `src/analytics/models.py`：Pydantic v2 全量模型（利差统一 `_bps`，美元统一 `_usd_m`，利率/比率统一 `_pct`/`_ratio`）
+- `src/analytics/liquidity_plumbing.py`：`compute_net_liquidity_series(db, as_of_timestamp)`、`evaluate_liquidity_plumbing(db, as_of_timestamp)`
+- `src/analytics/rates_credit.py`：`classify_yield_curve_quadrant(delta_dgs2_bps, delta_dgs10_bps, horizon_days)`、`evaluate_rates_credit(db, as_of_timestamp)`（对接 `TREASURY:AUCTION_3Y/10Y/30Y`）
+- `src/analytics/fx_offshore.py`：`compute_cross_currency_basis(sofr_price, estr_price, fx_near, fx_far, days=91)`、`compute_basis_from_provider(provider)`、`evaluate_fx_offshore(db, as_of_timestamp, futures_provider, asian_session_usd_change_pct)`
+- `src/analytics/positioning_flows.py`：`compute_risk_parity_leverage()`、`simulate_risk_parity_deleveraging()`、`compute_vol_control_leverage()`、`compute_aligned_log_return_stats()`（SPY/TLT 严格日期交集，零 ffill，`sqrt(252)` 年化）、`evaluate_month_end_rebalance()`、`evaluate_positioning_flows(db, as_of_timestamp)`（CFTC `043602`/`13874A`/`097741`/`099741`）
+- `src/analytics/bubble_criticality.py`：`transform_series_for_criticality()`、`compute_r0()`、`select_adf_lag_bic()`（禁 AIC）、`compute_bsadf_stat()`、`compute_gsadf_offline()`（仅离线复盘）、`run_wild_bootstrap_calibration()`（Numba 前缀和，BTC 固定单次 BIC 滞后）、`compute_tc_horizon()`、`fit_lppls_window()`、`scan_lppls_confidence()`、`classify_multiscale_resonance()`、`evaluate_lppls_persistence_count()`、`evaluate_asset_criticality_daily()`、`evaluate_macro_deanchor_track()`、`evaluate_criticality_suite()`（独立前缀 `DEANCHOR:QQQ_VS_REAL10Y`）
+- `src/analytics/snapshot.py`：`build_facts_payload(db, as_of_timestamp, futures_provider=None, assets=("QQQ","GOLD","US10Y","BTC"), persist=True, export_json_path=None) -> FactsPayload`
+- `src/analytics/backfill.py`：`run_historical_backfill(years=5, include_cftc=True)`、`run_weekly_bootstrap_calibration(db, as_of_date)`
 
-## 4. 自动化测试与实网 30 天冒烟结果
+### `facts_payload` 顶层字段与 Regime 占位契约
 
-- **Lint**：`ruff check src tests` → `All checks passed!`
-- **离线单测**：`.venv\Scripts\pytest.exe -v` → **`23 passed, 1 deselected`**
-- **实网冒烟**：`uv run pytest -m live -v` → **`1 passed`**（109.31s，1 条 Pandas4Warning: `xlrd` 未来建议切 `calamine`）
-- **数量级硬核查（`USD_MILLIONS` / `PERCENT`）**：
-  - `FRED:WALCL` `6,749,679.0` | `FRED:WRESBAL` `2,995,713.0` | `FRED:WDTGAL` `924,399.0` | `FRED:RRPONTSYD` `468.0`（2026-12-18）
-  - `NYFED:ONRRP_TAKEUP` 与 `FRED:RRPONTSYD` 近 5 日完全一致（468 / 19,502 / 9,871 / 332 / 329）
-  - `NYFED:SOMA_TOTAL` `6,369,048.34` | `NYFED:SRF_TAKEUP` `1,002.0` | `TREASURY:DTS_TGA` 仅含 `Closing Balance`（每日 1 行，12-16 值 `924,399.0` 与 `WDTGAL` 精确对齐）
-  - 利率类全部位于 `[0, 15]`（`DGS10=4.99`, `DGS2=4.81`, `IORB=4.15`, `SOFR=4.17`, `EFFR=4.14`, `OFR:REPO-DVP_AR_G30-P=4.26`）
-- **周三净流动性对齐（近 3 周，`WTREGEN` = 0 行）**：
-  - `2026-12-16`: `6,749,679 - 924,399 - 9,871 = 5,815,409.00`
-  - `2026-12-09`: `6,743,107 - 823,025 - 281 = 5,919,801.00`
-  - `2026-12-02`: `6,737,773 - 944,665 - 876 = 5,792,232.00`
-- **入库行数摘要**：CFTC `4,572`（4 数据集）、NY Fed `ACMTP10=20`/`ACMRNY10=20`/`ONRRP=30`/`SRF=15`/`SOMA=7`、OFR `FSI=20`/`FSI_FUNDING=20`/`STFM=20`、Fed `EBP=11`、Treasury `DTS=20`/`AUCTION=4`、`MKT:QQQ/GLD/SPY/TLT=21`、`MKT:BTC=30`（含周日 4 日、周六 4 日）
+- 顶层字段：`snapshot_id`、`as_of_timestamp`、`plumbing_status`、`regime`、`cross_validation_tags`、`liquidity_plumbing`、`rates_credit`、`fx_offshore`、`positioning_flows`、`criticality`、`data_freshness_warnings`、`metadata`
+- **重要占位**：`facts_snapshots.regime_state` 与 `payload.regime` 当前由 `plumbing_status` 确定性映射（`GREEN→CALM`、`AMBER→FRICTION`、`RED→DELEVERAGING`），且 `payload.regime.source == "PHASE2_PLUMBING_PROXY_PENDING_HMM"`，**待 Phase 3 `regime_hmm.py` 正式替换为 3 状态 HMM**。
 
-## 5. 实网修复记录与已知限制
+## 4. 实网回填、标定与验收结果
 
-- 已修复 3 项真实接口差异：① NY Fed ON RRP 补齐独立端点 `/rp/reverserepo/all/results/last/{n}.json`；② Treasury Auctions v2 适配新字段 `grand_total_par_awarded` / `prim_deal_comp_par_awarded` / `indir_bid_comp_par_awarded` / `dir_bid_comp_par_awarded` / `comp_auction_close_date`；③ 美股 ETF 链路加入 `Yahoo Finance v8 chart JSON`（`httpx`）作为备用源，规避 Windows 中文路径下 `curl_cffi` 的 `curl (77)` 证书报错及 Stooq JS 反爬页。
-- **已知限制与 Phase 2 备忘**：
-  - `NYFED:RDE` 因官网改版为客户端 JS 交互暂为 0 行（已显式抛出 `SchemaDriftError` 拦截，不绕过反爬），Phase 2 需将其设为可选降级项；
-  - `NYFED:SRF_TAKEUP` 因每日多场操作，`/last/30.json` 仅覆盖约 15 个工作日，Phase 2 计算 20 日 SRF 峰值与历史回填时需改用按日期区间或扩大条数抓取；
-  - 已复核 `CFTC:TFF_FUT_020601` 样本 `observation_date=2026-12-16`（周三）系 SODA 原始字段 `report_date_as_yyyy_mm_dd`，无日期解析偏移 Bug；`data/` 与 `.env` 已严格 gitignore。
+- **Lint & 离线单测**：`ruff check src tests` → `All checks passed!` | `pytest -m "not live"` → **`46 passed, 1 deselected`**（含 P1 全部 23 条回归 + P2 黄金与边界测试；`src/analytics/` 零技术分析污染物）
+- **黄金基准**：ClarusFT `-1.89 bps`（`implied_eur=2.2711%`）| 风险平价去杠杆 `34.17%`（`232.55%→153.09%`）| 合成 LPPLS `pos_ci=0.831`、`tc_med=19.97` 日 | 500 步 GBM `bsadf=-1.513 < cv_95=2.223`、`ci=0.000` | 防穿越比特级一致
+- **5 年实网回填**（`2021-12-15` → `2026-12-19`，`errors={}`，总 `41,259` 行）：`MKT:QQQ/GLD/SPY/TLT=1,258`、`MKT:BTC=1,464`、`FRED:DGS10=1,307`、`CFTC tff_futures/combined=736/736`（满 `156` 周）、`NYFED:SRF_TAKEUP=50` 个工作日（每日 `op_count=2` 加总）、`NYFED:RDE=0`（优雅降级 `DEGRADED_UNAVAILABLE`）
+- **`bsadf_critical_values`（5 条标定，总耗时 ~11.3s）**：
+  - `MKT:QQQ`（`T=756, k=1, B=999`）：`cv_95=2.6453`, `cv_99=3.2487`（`1.62s`）
+  - `MKT:GLD`（`T=1008, k=1, B=999`）：`cv_95=2.2069`, `cv_99=2.9450`（`1.37s`）
+  - `FRED:DGS10`（`T=756, k=1, B=999`）：`cv_95=2.0785`, `cv_99=2.7477`（`1.41s`）
+  - `MKT:BTC`（`T=1095, k=0[BIC], r0=0.082, B=1999`）：`cv_95=2.2512`, `cv_99=2.7779`（`5.36s`）
+  - `DEANCHOR:QQQ_VS_REAL10Y`（`T=756, k=1, B=999`）：`cv_95=2.0743`, `cv_99=2.4620`（`1.54s`）
+- **真实快照**：`data/snapshots/facts_payload.json`（已被 `.gitignore` 忽略），`plumbing_status=RED`（20 日 SRF 峰值 `41,668.0 USD_M` on `2026-11-30`），4+1 临界态全部 `NORMAL`/`ORDERLY_REPRICING`
 
-## 6. 下一阶段待办（Phase 2 — 待获批后启动）
+## 5. Phase 3 待办与顺手修复备忘
 
-1. 实现 `src/analytics/`：`liquidity_plumbing.py`、`rates_credit.py`、`fx_offshore.py`、`positioning_flows.py`、`bubble_criticality.py`（BSADF + Wild Bootstrap + 降维 LPPLS）。
-2. 通过全部黄金单元测试（`-1.89 bps`、`34.2%`、合成 LPPLS 正泡沫、随机游走零误报、防穿越断言）并输出真实 `facts_payload.json`。
+1. 实现 `src/analytics/regime_hmm.py`（MAD + 3 状态 HMM，替换 `PHASE2_PLUMBING_PROXY_PENDING_HMM`）、`src/analytics/risk_engine.py`（波动率定仓 + 临界态交叉验证矩阵 + 四层熔断）及美东定时 `scheduler`（周日离线 Wild Bootstrap）。
+2. **顺手处理备忘 ①**：`positioning_flows._business_days_remaining_in_month()` 目前用 `np.busday_count`（未扣美国联邦节假日），Phase 3 请复用 `src/ingestion/base.py` 节假日日历。
+3. **顺手处理备忘 ②**：NY Fed Repo `search.json` 实网返回 HTTP 400（当前已自动回退 `/last/100.json` 覆盖 50 日），Phase 3 接定时调度前核查官方查询参数名。

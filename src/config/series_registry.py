@@ -244,6 +244,8 @@ class LpplsProfileConfig(BaseModel):
     min_oscillation_O: float = Field(gt=0.0)
     min_rel_amplitude: float = Field(ge=0.05)
     tc_denom_floor_days: int = Field(ge=3)
+    tc_horizon_frac: float = Field(gt=0.0, le=0.5)
+    tc_horizon_max_days: int = Field(gt=0)
     max_rel_err: float = Field(gt=0.0)
     ci_warn: float = Field(gt=0.0, lt=1.0)
     ci_strong: float = Field(gt=0.0, lt=1.0)
