@@ -2,10 +2,10 @@
 
 ## 1. 当前阶段与状态
 
-- **当前所处阶段**：`Phase 1（脚手架、双时间戳存储与官方数据管道）` — 待人工 Checkpoint 审批
-- **工作分支**：`feat/phase-1-ingestion`（基于 `main` 提交 `f6b64d1`，未合并、未 push）
-- **更新时间（UTC）**：`2026-12-19 12:48Z`
-- **人工 Checkpoint 状态**：`待审批`
+- **当前所处阶段**：`Phase 1（脚手架、双时间戳存储与官方数据管道）` — Checkpoint 已通过，已合入 `main`
+- **工作分支**：`main`（标签 `v0.1-phase1`）
+- **更新时间（UTC）**：`2026-12-19 12:52Z`
+- **人工 Checkpoint 状态**：`已通过`
 
 ## 2. 数据库 Schema 与规范单位（v1.0.0）
 
@@ -50,7 +50,10 @@
 ## 5. 实网修复记录与已知限制
 
 - 已修复 3 项真实接口差异：① NY Fed ON RRP 补齐独立端点 `/rp/reverserepo/all/results/last/{n}.json`；② Treasury Auctions v2 适配新字段 `grand_total_par_awarded` / `prim_deal_comp_par_awarded` / `indir_bid_comp_par_awarded` / `dir_bid_comp_par_awarded` / `comp_auction_close_date`；③ 美股 ETF 链路加入 `Yahoo Finance v8 chart JSON`（`httpx`）作为备用源，规避 Windows 中文路径下 `curl_cffi` 的 `curl (77)` 证书报错及 Stooq JS 反爬页。
-- **已知限制**：NY Fed RDE 网页改为客户端 JS 交互下载，直链返回 HTML 软 404（已显式抛出 `SchemaDriftError` 拦截，不绕过反爬）；`data/` 与 `.env` 已严格 gitignore。
+- **已知限制与 Phase 2 备忘**：
+  - `NYFED:RDE` 因官网改版为客户端 JS 交互暂为 0 行（已显式抛出 `SchemaDriftError` 拦截，不绕过反爬），Phase 2 需将其设为可选降级项；
+  - `NYFED:SRF_TAKEUP` 因每日多场操作，`/last/30.json` 仅覆盖约 15 个工作日，Phase 2 计算 20 日 SRF 峰值与历史回填时需改用按日期区间或扩大条数抓取；
+  - 已复核 `CFTC:TFF_FUT_020601` 样本 `observation_date=2026-12-16`（周三）系 SODA 原始字段 `report_date_as_yyyy_mm_dd`，无日期解析偏移 Bug；`data/` 与 `.env` 已严格 gitignore。
 
 ## 6. 下一阶段待办（Phase 2 — 待获批后启动）
 
