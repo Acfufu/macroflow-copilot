@@ -1,0 +1,64 @@
+"""Application settings loaded from environment variables and .env."""
+
+from __future__ import annotations
+
+from pathlib import Path
+
+from pydantic import Field, field_validator
+from pydantic_settings import BaseSettings, SettingsConfigDict
+
+
+class Settings(BaseSettings):
+    """Runtime settings for MacroFlow Copilot Phase 1 ingestion and storage."""
+
+    model_config = SettingsConfigDict(
+        env_file=".env",
+        env_file_encoding="utf-8",
+        extra="ignore",
+        case_sensitive=False,
+    )
+
+    fred_api_key: str | None = Field(default=None, alias="FRED_API_KEY")
+    cftc_app_token: str | None = Field(default=None, alias="CFTC_APP_TOKEN")
+    databento_api_key: str | None = Field(default=None, alias="DATABENTO_API_KEY")
+
+    db_path: Path = Field(default=Path("data/macroflow.duckdb"), alias="MACROFLOW_DB_PATH")
+    parquet_dir: Path = Field(default=Path("data/parquet"), alias="MACROFLOW_PARQUET_DIR")
+    log_level: str = Field(default="INFO", alias="LOG_LEVEL")
+
+    http_timeout_s: float = Field(default=30.0, gt=0.0)
+    http_max_retries: int = Field(default=3, ge=0, le=10)
+    fred_max_requests_per_minute: int = Field(default=100, ge=1, lt=120)
+
+    fred_base_url: str = "https://api.stlouisfed.org/fred/series/observations"
+    nyfed_api_base_url: str = "https://markets.newyorkfed.org/api"
+    nyfed_acm_url: str = (
+        "https://www.newyorkfed.org/medialibrary/media/research/data_indicators/ACMTermPremium.xls"
+    )
+    nyfed_rde_url: str = (
+        "https://www.newyorkfed.org/medialibrary/media/research/data_indicators/RDE_data.xlsx"
+    )
+    treasury_dts_url: str = (
+        "https://api.fiscaldata.treasury.gov/services/api/fiscal_service/v1/accounting/dts/operating_cash_balance"
+    )
+    treasury_auctions_url: str = (
+        "https://api.fiscaldata.treasury.gov/services/api/fiscal_service/v1/accounting/od/treasury_securities_auctions_v2"
+    )
+    ofr_stfm_url: str = "https://data.financialresearch.gov/v1/series/full"
+    ofr_fsi_csv_url: str = (
+        "https://www.financialresearch.gov/financial-stress-index/data/fsi.csv"
+    )
+    fed_ebp_csv_url: str = (
+        "https://www.federalreserve.gov/econres/notes/feds-notes/ebp_csv.csv"
+    )
+    cftc_soda_base_url: str = "https://publicreporting.cftc.gov/resource"
+    stooq_csv_url: str = "https://stooq.com/q/d/l/"
+    binance_vision_base_url: str = "https://data-api.binance.vision/api/v3/klines"
+    coinbase_exchange_base_url: str = "https://api.exchange.coinbase.com"
+
+    @field_validator("fred_api_key", "cftc_app_token", "databento_api_key", mode="before")
+    @classmethod
+    def _empty_str_to_none(cls, v: object) -> object:
+        if isinstance(v, str) and not v.strip():
+            return None
+        return v
