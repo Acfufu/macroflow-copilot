@@ -26,6 +26,7 @@ venv/
 .numba_cache/
 .coverage
 htmlcov/
+*.egg-info/
 
 # Frontend / Next.js
 node_modules/

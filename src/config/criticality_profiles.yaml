@@ -1,0 +1,140 @@
+# MacroFlow Copilot — Differentiated LPPLS / BSADF Criticality Profiles
+# Strictly aligned with AGENTS.md Section 3.2.
+# NEVER share a single hardcoded threshold across assets with different volatility / calendars.
+
+profiles:
+  QQQ:
+    series_id: "MKT:QQQ"
+    calendar_days_per_year: 252
+    calendar_type: "trading_days"
+    preprocessing:
+      lppls_transform: "log_price"
+      bsadf_transform: "log_price"
+    lppls:
+      pos_bubble_window: [60, 630]
+      neg_bubble_window: [25, 150]
+      step_dt1: 5
+      m_range: [0.15, 0.85]
+      omega_range: [6.0, 13.0]
+      min_damping_D: 0.8
+      min_oscillation_O: 2.5
+      min_rel_amplitude: 0.05
+      tc_denom_floor_days: 3
+      max_rel_err: 0.05
+      ci_warn: 0.35
+      ci_strong: 0.60
+    bsadf:
+      window_size_T: 756
+      r0_formula: "0.01 + 1.8 / sqrt(T)"
+      r0_floor: null
+      adf_lag_method: "fixed"
+      adf_lag_fixed: 1
+      adf_lag_max: 1
+      forbid_aic: true
+      bootstrap_B: 999
+      bootstrap_Sb: 252
+      min_persistence_days: 7
+      trigger_quantile: 95
+
+  GOLD:
+    series_id: "MKT:GLD"
+    calendar_days_per_year: 252
+    calendar_type: "trading_days"
+    preprocessing:
+      lppls_transform: "log_price"
+      bsadf_transform: "log_price"
+    lppls:
+      pos_bubble_window: [90, 750]
+      neg_bubble_window: [35, 180]
+      step_dt1: 5
+      m_range: [0.15, 0.80]
+      omega_range: [5.0, 12.0]
+      min_damping_D: 0.8
+      min_oscillation_O: 2.5
+      min_rel_amplitude: 0.05
+      tc_denom_floor_days: 3
+      max_rel_err: 0.04
+      ci_warn: 0.30
+      ci_strong: 0.55
+    bsadf:
+      window_size_T: 1008
+      r0_formula: "0.01 + 1.8 / sqrt(T)"
+      r0_floor: null
+      adf_lag_method: "fixed"
+      adf_lag_fixed: 1
+      adf_lag_max: 1
+      forbid_aic: true
+      bootstrap_B: 999
+      bootstrap_Sb: 252
+      min_persistence_days: 9
+      trigger_quantile: 95
+
+  US10Y:
+    series_id: "FRED:DGS10"
+    calendar_days_per_year: 252
+    calendar_type: "trading_days"
+    preprocessing:
+      # NEVER apply ln(y_t) directly to 10Y Treasury yield.
+      # Use synthetic constant-duration zero-coupon log-price: ln(100) - 10 * y_t (decimal yield).
+      lppls_transform: "synthetic_zero_coupon_log_price"
+      lppls_duration_years: 10.0
+      lppls_par_value: 100.0
+      bsadf_transform: "yield_level"
+    lppls:
+      pos_bubble_window: [45, 360]
+      neg_bubble_window: [20, 180]
+      step_dt1: 5
+      m_range: [0.10, 0.80]
+      omega_range: [6.0, 13.0]
+      min_damping_D: 1.0
+      min_oscillation_O: 2.0
+      min_rel_amplitude: 0.05
+      tc_denom_floor_days: 3
+      max_rel_err: 0.025
+      ci_warn: 0.40
+      ci_strong: 0.65
+    bsadf:
+      window_size_T: 756
+      r0_formula: "0.01 + 1.8 / sqrt(T)"
+      r0_floor: null
+      adf_lag_method: "fixed"
+      adf_lag_fixed: 1
+      adf_lag_max: 1
+      forbid_aic: true
+      bootstrap_B: 999
+      bootstrap_Sb: 252
+      min_persistence_days: 5
+      trigger_quantile: 95
+
+  BTC:
+    series_id: "MKT:BTC"
+    calendar_days_per_year: 365
+    calendar_type: "calendar_days_utc"
+    preprocessing:
+      lppls_transform: "log_price"
+      bsadf_transform: "log_price"
+    lppls:
+      pos_bubble_window: [90, 900]
+      neg_bubble_window: [30, 240]
+      step_dt1: 7
+      m_range: [0.10, 0.85]
+      omega_range: [6.0, 11.5]
+      min_damping_D: 1.0
+      min_oscillation_O: 3.0
+      min_rel_amplitude: 0.05
+      tc_denom_floor_days: 3
+      max_rel_err: 0.12
+      ci_warn: 0.45
+      ci_strong: 0.70
+    bsadf:
+      window_size_T: 1095
+      r0_formula: "max(0.082, 0.01 + 1.8 / sqrt(T))"
+      r0_floor: 0.082
+      adf_lag_method: "BIC"
+      adf_lag_fixed: null
+      adf_lag_max: 6
+      forbid_aic: true
+      bootstrap_B: 1999
+      bootstrap_Sb: 365
+      min_persistence_days: 11
+      trigger_quantile: 99

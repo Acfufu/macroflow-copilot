@@ -1,0 +1,1 @@
+"""MacroFlow Copilot root package."""

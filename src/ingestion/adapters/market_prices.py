@@ -1,0 +1,403 @@
+"""Broker-free daily market price adapter (close-only, zero technical analysis).
+
+- Equities/ETFs (QQQ, GLD, SPY, TLT): yfinance primary -> Stooq CSV fallback.
+- BTC (365-day UTC calendar): Binance Vision mirror primary
+  (https://data-api.binance.vision/api/v3/klines) -> Coinbase Exchange fallback.
+- US10Y: explicitly reuses FRED:DGS10 (no duplicate scraping).
+"""
+
+from __future__ import annotations
+
+import csv
+import io
+import math
+from collections.abc import Callable
+from datetime import UTC, date, datetime, timedelta
+
+import httpx
+import pandas as pd
+
+from src.config.series_registry import CanonicalUnit, RawUnit, ReleaseScheduleRule
+from src.config.settings import Settings
+from src.ingestion.base import (
+    BaseIngestor,
+    IngestionError,
+    SchemaDriftError,
+    compute_release_timestamp,
+)
+from src.storage.models import RawSeriesRecord, parse_optional_float
+
+YFinanceFetcher = Callable[[str, date, date], pd.DataFrame]
+
+SUPPORTED_EQUITY_TICKERS: frozenset[str] = frozenset({"QQQ", "GLD", "SPY", "TLT"})
+
+
+def resolve_us10y_series_id() -> str:
+    """US10Y strictly reuses FRED:DGS10 rather than duplicate scraping."""
+    return "FRED:DGS10"
+
+
+def _default_yfinance_fetcher(ticker: str, start_date: date, end_date: date) -> pd.DataFrame:
+    import yfinance as yf
+
+    df = yf.download(
+        ticker,
+        start=start_date.isoformat(),
+        end=(end_date + timedelta(days=1)).isoformat(),
+        interval="1d",
+        auto_adjust=True,
+        progress=False,
+    )
+    return df
+
+
+def _validate_positive_close(close: float | None, symbol: str, obs_dt: date) -> float:
+    if close is None or math.isnan(close) or close <= 0.0:
+        raise IngestionError(f"Invalid non-positive/NaN close price for {symbol} on {obs_dt}: {close!r}")
+    return float(close)
+
+
+class MarketPricesAdapter(BaseIngestor):
+    """Broker-free close-only daily price adapter."""
+
+    def __init__(
+        self,
+        settings: Settings,
+        client: httpx.Client | None = None,
+        yfinance_fetcher: YFinanceFetcher | None = None,
+        sleeper: Callable[[float], None] | None = None,
+    ) -> None:
+        self.settings = settings
+        self._yf_fetcher = yfinance_fetcher or _default_yfinance_fetcher
+        super().__init__(
+            client=client,
+            timeout_s=settings.http_timeout_s,
+            max_retries=settings.http_max_retries,
+            sleeper=sleeper if sleeper is not None else __import__("time").sleep,
+        )
+
+    def _parse_yfinance_df(
+        self,
+        ticker: str,
+        df: pd.DataFrame,
+    ) -> list[RawSeriesRecord]:
+        if df is None or df.empty:
+            raise IngestionError(f"yfinance returned empty DataFrame for {ticker}")
+
+        close_series: pd.Series
+        if isinstance(df.columns, pd.MultiIndex):
+            if ("Close", ticker) in df.columns:
+                close_series = df[("Close", ticker)]
+            elif "Close" in df.columns.get_level_values(0):
+                close_series = df["Close"].iloc[:, 0]
+            else:
+                raise SchemaDriftError(f"yfinance MultiIndex missing Close column for {ticker}")
+        else:
+            if "Close" not in df.columns:
+                raise SchemaDriftError(f"yfinance DataFrame missing Close column for {ticker}")
+            close_series = df["Close"]
+
+        seen_dates: set[date] = set()
+        records: list[RawSeriesRecord] = []
+        for idx, raw_close in close_series.items():
+            obs_dt = pd.to_datetime(idx).date()
+            if obs_dt in seen_dates:
+                raise IngestionError(f"Duplicate date {obs_dt} in yfinance output for {ticker}")
+            seen_dates.add(obs_dt)
+            close = _validate_positive_close(parse_optional_float(raw_close), ticker, obs_dt)
+            records.append(
+                RawSeriesRecord(
+                    series_id=f"MKT:{ticker}",
+                    source="MARKET",
+                    observation_date=obs_dt,
+                    release_timestamp=compute_release_timestamp(
+                        obs_dt, ReleaseScheduleRule.US_EQUITY_CLOSE_1600_ET
+                    ),
+                    value=close,
+                    metadata={
+                        "raw_unit": RawUnit.USD_PRICE.value,
+                        "canonical_unit": CanonicalUnit.USD_PRICE.value,
+                        "unit_multiplier": 1.0,
+                        "provider": "yfinance",
+                        "calendar": "US_TRADING_DAYS_252",
+                    },
+                )
+            )
+        return sorted(records, key=lambda r: r.observation_date)
+
+    def _fetch_stooq_csv(self, ticker: str, start_date: date, end_date: date) -> list[RawSeriesRecord]:
+        csv_text = self.get_text(
+            self.settings.stooq_csv_url,
+            params={"s": f"{ticker.lower()}.us", "i": "d"},
+        )
+        reader = csv.DictReader(io.StringIO(csv_text))
+        if reader.fieldnames is None or "Date" not in reader.fieldnames or "Close" not in reader.fieldnames:
+            raise SchemaDriftError(
+                f"Stooq CSV for {ticker} missing Date/Close headers (found {reader.fieldnames})"
+            )
+        seen_dates: set[date] = set()
+        records: list[RawSeriesRecord] = []
+        for row in reader:
+            raw_dt = (row.get("Date") or "").strip()
+            if not raw_dt:
+                continue
+            obs_dt = date.fromisoformat(raw_dt)
+            if obs_dt < start_date or obs_dt > end_date:
+                continue
+            if obs_dt in seen_dates:
+                raise IngestionError(f"Duplicate date {obs_dt} in Stooq CSV for {ticker}")
+            seen_dates.add(obs_dt)
+            close = _validate_positive_close(parse_optional_float(row.get("Close")), ticker, obs_dt)
+            records.append(
+                RawSeriesRecord(
+                    series_id=f"MKT:{ticker}",
+                    source="MARKET",
+                    observation_date=obs_dt,
+                    release_timestamp=compute_release_timestamp(
+                        obs_dt, ReleaseScheduleRule.US_EQUITY_CLOSE_1600_ET
+                    ),
+                    value=close,
+                    metadata={
+                        "raw_unit": RawUnit.USD_PRICE.value,
+                        "canonical_unit": CanonicalUnit.USD_PRICE.value,
+                        "unit_multiplier": 1.0,
+                        "provider": "stooq",
+                        "calendar": "US_TRADING_DAYS_252",
+                    },
+                )
+            )
+        if not records:
+            raise IngestionError(f"Stooq returned no rows for {ticker} in [{start_date}, {end_date}]")
+        return sorted(records, key=lambda r: r.observation_date)
+
+    def _fetch_yahoo_chart_json(
+        self, ticker: str, start_date: date, end_date: date
+    ) -> list[RawSeriesRecord]:
+        """Fetch close-only daily prices via Yahoo Finance v8 chart JSON over httpx.
+
+        Avoids Windows curl_cffi CA-bundle path bugs when repo lives under non-ASCII paths.
+        """
+        period1 = int(datetime.combine(start_date, datetime.min.time(), tzinfo=UTC).timestamp())
+        period2 = int(
+            datetime.combine(end_date + timedelta(days=1), datetime.min.time(), tzinfo=UTC).timestamp()
+        )
+        url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
+        payload = self.get_json(
+            url,
+            params={
+                "period1": period1,
+                "period2": period2,
+                "interval": "1d",
+                "includeAdjustedClose": "true",
+            },
+        )
+        try:
+            result = payload["chart"]["result"][0]
+            timestamps = result["timestamp"]
+            indicators = result["indicators"]
+            if "adjclose" in indicators and indicators["adjclose"]:
+                closes = indicators["adjclose"][0]["adjclose"]
+            else:
+                closes = indicators["quote"][0]["close"]
+        except (KeyError, IndexError, TypeError) as exc:
+            raise SchemaDriftError(
+                f"Unexpected Yahoo v8 chart payload for {ticker}: {exc}"
+            ) from exc
+
+        seen_dates: set[date] = set()
+        records: list[RawSeriesRecord] = []
+        for ts, raw_close in zip(timestamps, closes, strict=False):
+            obs_dt = datetime.fromtimestamp(int(ts), tz=UTC).date()
+            if obs_dt < start_date or obs_dt > end_date or obs_dt in seen_dates:
+                continue
+            if raw_close is None:
+                continue
+            seen_dates.add(obs_dt)
+            close = _validate_positive_close(parse_optional_float(raw_close), ticker, obs_dt)
+            records.append(
+                RawSeriesRecord(
+                    series_id=f"MKT:{ticker}",
+                    source="MARKET",
+                    observation_date=obs_dt,
+                    release_timestamp=compute_release_timestamp(
+                        obs_dt, ReleaseScheduleRule.US_EQUITY_CLOSE_1600_ET
+                    ),
+                    value=close,
+                    metadata={
+                        "raw_unit": RawUnit.USD_PRICE.value,
+                        "canonical_unit": CanonicalUnit.USD_PRICE.value,
+                        "unit_multiplier": 1.0,
+                        "provider": "yahoo_v8_chart",
+                        "calendar": "US_TRADING_DAYS_252",
+                    },
+                )
+            )
+        if not records:
+            raise IngestionError(
+                f"Yahoo v8 chart returned no rows for {ticker} in [{start_date}, {end_date}]"
+            )
+        return sorted(records, key=lambda r: r.observation_date)
+
+    def fetch_equity_daily(
+        self,
+        ticker: str,
+        start_date: date,
+        end_date: date,
+    ) -> list[RawSeriesRecord]:
+        """Fetch close-only daily prices for QQQ/GLD/SPY/TLT.
+
+        Fallback chain: yfinance -> Yahoo v8 chart JSON (httpx) -> Stooq CSV.
+        """
+        sym = ticker.strip().upper()
+        if sym == "US10Y":
+            raise ValueError(
+                f"US10Y must reuse {resolve_us10y_series_id()} via FredAlfredIngestor"
+            )
+        if sym not in SUPPORTED_EQUITY_TICKERS:
+            raise ValueError(
+                f"Unsupported equity ticker {sym!r}; expected one of {sorted(SUPPORTED_EQUITY_TICKERS)}"
+            )
+        try:
+            df = self._yf_fetcher(sym, start_date, end_date)
+            return self._parse_yfinance_df(sym, df)
+        except (IngestionError, RuntimeError, ValueError, KeyError, OSError):
+            try:
+                return self._fetch_yahoo_chart_json(sym, start_date, end_date)
+            except (IngestionError, SchemaDriftError, RuntimeError, ValueError):
+                return self._fetch_stooq_csv(sym, start_date, end_date)
+
+    def _fetch_btc_binance_vision(
+        self,
+        start_date: date,
+        end_date: date,
+        now_utc: datetime,
+    ) -> list[RawSeriesRecord]:
+        start_ms = int(datetime.combine(start_date, datetime.min.time(), tzinfo=UTC).timestamp() * 1000)
+        end_ms = int(
+            datetime.combine(end_date + timedelta(days=1), datetime.min.time(), tzinfo=UTC).timestamp()
+            * 1000
+            - 1
+        )
+        payload = self.get_json(
+            self.settings.binance_vision_base_url,
+            params={
+                "symbol": "BTCUSDT",
+                "interval": "1d",
+                "startTime": start_ms,
+                "endTime": end_ms,
+                "limit": 1000,
+            },
+        )
+        if not isinstance(payload, list):
+            raise SchemaDriftError("Binance Vision klines response is not a list")
+
+        records: list[RawSeriesRecord] = []
+        seen_dates: set[date] = set()
+        for bar in payload:
+            if not isinstance(bar, list) or len(bar) < 7:
+                raise SchemaDriftError(f"Unexpected Binance Vision bar format: {bar!r}")
+            open_time_ms = int(bar[0])
+            close_time_ms = int(bar[6])
+            close_dt_utc = datetime.fromtimestamp(close_time_ms / 1000.0, tz=UTC)
+            # Strictly drop unclosed UTC daily candle to prevent intraday lookahead
+            if close_dt_utc > now_utc:
+                continue
+            obs_dt = datetime.fromtimestamp(open_time_ms / 1000.0, tz=UTC).date()
+            if obs_dt < start_date or obs_dt > end_date or obs_dt in seen_dates:
+                continue
+            seen_dates.add(obs_dt)
+            close = _validate_positive_close(parse_optional_float(bar[4]), "BTC", obs_dt)
+            records.append(
+                RawSeriesRecord(
+                    series_id="MKT:BTC",
+                    source="MARKET",
+                    observation_date=obs_dt,
+                    release_timestamp=compute_release_timestamp(
+                        obs_dt, ReleaseScheduleRule.CRYPTO_UTC_DAILY_CLOSE
+                    ),
+                    value=close,
+                    metadata={
+                        "raw_unit": RawUnit.USD_PRICE.value,
+                        "canonical_unit": CanonicalUnit.USD_PRICE.value,
+                        "unit_multiplier": 1.0,
+                        "provider": "binance_vision",
+                        "endpoint": self.settings.binance_vision_base_url,
+                        "calendar": "UTC_365_CALENDAR_DAYS",
+                    },
+                )
+            )
+        if not records:
+            raise IngestionError("Binance Vision returned no closed daily BTC candles")
+        return sorted(records, key=lambda r: r.observation_date)
+
+    def _fetch_btc_coinbase(
+        self,
+        start_date: date,
+        end_date: date,
+        now_utc: datetime,
+    ) -> list[RawSeriesRecord]:
+        url = f"{self.settings.coinbase_exchange_base_url}/products/BTC-USD/candles"
+        payload = self.get_json(
+            url,
+            params={
+                "granularity": 86400,
+                "start": f"{start_date.isoformat()}T00:00:00Z",
+                "end": f"{(end_date + timedelta(days=1)).isoformat()}T00:00:00Z",
+            },
+        )
+        if not isinstance(payload, list):
+            raise SchemaDriftError("Coinbase candles response is not a list")
+
+        records: list[RawSeriesRecord] = []
+        seen_dates: set[date] = set()
+        for bar in payload:
+            # Coinbase format: [time, low, high, open, close, volume]
+            if not isinstance(bar, list) or len(bar) < 5:
+                raise SchemaDriftError(f"Unexpected Coinbase candle format: {bar!r}")
+            open_ts = int(bar[0])
+            close_dt_utc = datetime.fromtimestamp(open_ts + 86400, tz=UTC)
+            if close_dt_utc > now_utc:
+                continue
+            obs_dt = datetime.fromtimestamp(open_ts, tz=UTC).date()
+            if obs_dt < start_date or obs_dt > end_date or obs_dt in seen_dates:
+                continue
+            seen_dates.add(obs_dt)
+            close = _validate_positive_close(parse_optional_float(bar[4]), "BTC", obs_dt)
+            records.append(
+                RawSeriesRecord(
+                    series_id="MKT:BTC",
+                    source="MARKET",
+                    observation_date=obs_dt,
+                    release_timestamp=compute_release_timestamp(
+                        obs_dt, ReleaseScheduleRule.CRYPTO_UTC_DAILY_CLOSE
+                    ),
+                    value=close,
+                    metadata={
+                        "raw_unit": RawUnit.USD_PRICE.value,
+                        "canonical_unit": CanonicalUnit.USD_PRICE.value,
+                        "unit_multiplier": 1.0,
+                        "provider": "coinbase",
+                        "calendar": "UTC_365_CALENDAR_DAYS",
+                    },
+                )
+            )
+        if not records:
+            raise IngestionError("Coinbase returned no closed daily BTC candles")
+        return sorted(records, key=lambda r: r.observation_date)
+
+    def fetch_btc_daily(
+        self,
+        start_date: date,
+        end_date: date,
+        *,
+        now_utc: datetime | None = None,
+    ) -> list[RawSeriesRecord]:
+        """Fetch closed BTC UTC 365-day daily bars (Binance Vision mirror -> Coinbase fallback)."""
+        cutoff = now_utc or datetime.now(tz=UTC)
+        if cutoff.tzinfo is None:
+            raise ValueError("now_utc must be timezone-aware")
+        cutoff_utc = cutoff.astimezone(UTC)
+        try:
+            return self._fetch_btc_binance_vision(start_date, end_date, cutoff_utc)
+        except (IngestionError, RuntimeError, ValueError):
+            return self._fetch_btc_coinbase(start_date, end_date, cutoff_utc)
