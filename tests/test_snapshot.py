@@ -86,9 +86,13 @@ def test_build_facts_payload_end_to_end_offline(db: MacroFlowDB, tmp_path: Path)
     payload = build_facts_payload(db, as_of_ts, persist=True, export_json_path=json_out)
 
     assert payload.plumbing_status == "GREEN"
-    assert payload.regime.source == "PHASE2_PLUMBING_PROXY_PENDING_HMM"
+    assert payload.regime.source == "FALLBACK_PLUMBING_PROXY"
     assert payload.regime.regime_state == "CALM"
     assert abs(sum(payload.regime.regime_probs.values()) - 1.0) < 1e-9
+    assert any(w.code == "HMM_INSUFFICIENT_HISTORY" for w in payload.data_freshness_warnings)
+    assert payload.risk_controls is not None
+    assert payload.risk_controls.any_kill_switch_triggered is False
+    assert payload.metadata["schema_version"] == "phase3_v1"
     assert payload.fx_offshore.basis is not None
     assert payload.fx_offshore.basis.basis_bps == -1.89 or abs(payload.fx_offshore.basis.basis_bps + 1.89) < 0.02
     assert any(w.code == "RDE_UNAVAILABLE" for w in payload.data_freshness_warnings)
@@ -102,4 +106,51 @@ def test_build_facts_payload_end_to_end_offline(db: MacroFlowDB, tmp_path: Path)
     assert json_out.exists()
     loaded = json.loads(json_out.read_text(encoding="utf-8"))
     assert loaded["snapshot_id"] == payload.snapshot_id
-    assert loaded["regime"]["source"] == "PHASE2_PLUMBING_PROXY_PENDING_HMM"
+    assert loaded["regime"]["source"] == "FALLBACK_PLUMBING_PROXY"
+    assert loaded["risk_controls"] is not None
+
+
+def test_build_facts_payload_with_full_hmm_history(db: MacroFlowDB) -> None:
+    """With >= 260 trading days of aligned macro/market data, snapshot uses HMM_3STATE_GAUSSIAN."""
+    rng = np.random.default_rng(1234)
+    bdays: list[date] = []
+    cur = date(2025, 11, 1)
+    while len(bdays) < 280:
+        if cur.weekday() < 5:
+            bdays.append(cur)
+        cur += timedelta(days=1)
+
+    spy = 500.0 * np.exp(np.cumsum(rng.normal(0.0003, 0.010, len(bdays))))
+    tlt = 95.0 * np.exp(np.cumsum(rng.normal(0.0, 0.007, len(bdays))))
+    qqq = 450.0 * np.exp(np.cumsum(rng.normal(0.0003, 0.012, len(bdays))))
+    gld = 230.0 * np.exp(np.cumsum(rng.normal(0.0002, 0.008, len(bdays))))
+    btc = 85_000.0 * np.exp(np.cumsum(rng.normal(0.0004, 0.025, len(bdays))))
+
+    rows: list[RawSeriesRecord] = []
+    for i, d in enumerate(bdays):
+        rel = datetime(d.year, d.month, d.day, 21, 0, tzinfo=UTC)
+        stress = 1.0 if 150 <= i <= 190 else 0.0
+        rows.extend(
+            [
+                RawSeriesRecord(series_id="FRED:IORB", source="FRED", observation_date=d, release_timestamp=rel, value=4.15),
+                RawSeriesRecord(series_id="NYFED:SOFR", source="NYFED", observation_date=d, release_timestamp=rel, value=4.15 + 0.02 + 0.18 * stress),
+                RawSeriesRecord(series_id="OFR:FSI_FUNDING", source="OFR", observation_date=d, release_timestamp=rel, value=-0.3 + 2.2 * stress),
+                RawSeriesRecord(series_id="FRED:BAA10Y", source="FRED", observation_date=d, release_timestamp=rel, value=1.8 + 0.9 * stress),
+                RawSeriesRecord(series_id="FRED:DGS10", source="FRED", observation_date=d, release_timestamp=rel, value=4.25),
+                RawSeriesRecord(series_id="FRED:DGS2", source="FRED", observation_date=d, release_timestamp=rel, value=4.05),
+                RawSeriesRecord(series_id="FRED:T10YIE", source="FRED", observation_date=d, release_timestamp=rel, value=2.30),
+                RawSeriesRecord(series_id="MKT:SPY", source="MARKET", observation_date=d, release_timestamp=rel, value=float(spy[i])),
+                RawSeriesRecord(series_id="MKT:TLT", source="MARKET", observation_date=d, release_timestamp=rel, value=float(tlt[i])),
+                RawSeriesRecord(series_id="MKT:QQQ", source="MARKET", observation_date=d, release_timestamp=rel, value=float(qqq[i])),
+                RawSeriesRecord(series_id="MKT:GLD", source="MARKET", observation_date=d, release_timestamp=rel, value=float(gld[i])),
+                RawSeriesRecord(series_id="MKT:BTC", source="MARKET", observation_date=d, release_timestamp=rel, value=float(btc[i])),
+            ]
+        )
+    db.upsert_raw_series(rows)
+
+    as_of_ts = datetime(bdays[-1].year, bdays[-1].month, bdays[-1].day, 23, 59, tzinfo=UTC)
+    payload = build_facts_payload(db, as_of_ts, persist=True)
+    assert payload.regime.source == "HMM_3STATE_GAUSSIAN"
+    assert payload.regime.regime_state in {"CALM", "FRICTION", "DELEVERAGING"}
+    assert abs(sum(payload.regime.regime_probs.values()) - 1.0) < 1e-9
+    assert payload.regime.training_window_obs >= 200

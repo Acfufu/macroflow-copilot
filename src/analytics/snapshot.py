@@ -12,50 +12,22 @@ from src.analytics.bubble_criticality import evaluate_criticality_suite
 from src.analytics.fx_offshore import evaluate_fx_offshore
 from src.analytics.liquidity_plumbing import evaluate_liquidity_plumbing
 from src.analytics.models import (
-    CriticalitySignalDetail,
+    CrossValidationDecision,
     CrossValidationTagLiteral,
     DataFreshnessWarning,
     FactsPayload,
-    RegimeProxyBlock,
+    RiskControlsReport,
 )
 from src.analytics.positioning_flows import evaluate_positioning_flows
 from src.analytics.rates_credit import evaluate_rates_credit
+from src.analytics.regime_hmm import evaluate_regime_hmm
+from src.analytics.risk_engine import (
+    evaluate_all_active_theses,
+    evaluate_cross_validation_action,
+)
 from src.ingestion.adapters.futures_provider import FuturesQuoteProvider
 from src.storage.db import MacroFlowDB
-from src.storage.models import FactsSnapshotRecord, PlumbingStatusLiteral, ensure_utc_timestamp
-
-_PLUMBING_TO_REGIME_PROXY: dict[PlumbingStatusLiteral, tuple[str, dict[str, float]]] = {
-    "GREEN": ("CALM", {"calm": 0.80, "friction": 0.15, "deleveraging": 0.05}),
-    "AMBER": ("FRICTION", {"calm": 0.15, "friction": 0.70, "deleveraging": 0.15}),
-    "RED": ("DELEVERAGING", {"calm": 0.05, "friction": 0.20, "deleveraging": 0.75}),
-}
-
-
-def _classify_cross_validation_tag(
-    detail: CriticalitySignalDetail,
-    plumbing_status: PlumbingStatusLiteral,
-    positive_corr_crowded: bool,
-    basis_stable: bool,
-    deanchor_explosive: bool,
-) -> CrossValidationTagLiteral:
-    """Apply AGENTS.md §4.4 dual-track & macro-plumbing cross-validation gate."""
-    pos_alarm = detail.lppls_alert_confirmed and detail.bsadf_regime in {
-        "EXPLOSIVE_95",
-        "EXPLOSIVE_99",
-    }
-    neg_alarm = detail.lppls_neg_alert_confirmed
-
-    if pos_alarm:
-        if plumbing_status in {"AMBER", "RED"} or positive_corr_crowded:
-            return "HIGH_FRAGILITY_PHASE_TRANSITION"
-        if plumbing_status == "GREEN" and basis_stable and not deanchor_explosive:
-            return "LIQUIDITY_DRIVEN_MELTUP"
-        return "HIGH_FRAGILITY_PHASE_TRANSITION"
-
-    if neg_alarm and plumbing_status in {"AMBER", "RED"}:
-        return "FORCED_LIQUIDATION_EXHAUSTION"
-
-    return "ORDERLY_REPRICING"
+from src.storage.models import FactsSnapshotRecord, ensure_utc_timestamp
 
 
 def _make_snapshot_id(as_of_utc: datetime, assets: Sequence[str]) -> str:
@@ -70,6 +42,7 @@ def build_facts_payload(
     *,
     futures_provider: FuturesQuoteProvider | None = None,
     assets: Sequence[str] = ("QQQ", "GOLD", "US10Y", "BTC"),
+    policy_backstop_events: Sequence[str] = (),
     persist: bool = True,
     export_json_path: Path | None = None,
 ) -> FactsPayload:
@@ -84,34 +57,60 @@ def build_facts_payload(
         db, as_of_utc, assets=tuple(assets), persist=persist
     )
 
-    # Phase 2 regime proxy mapped deterministically from plumbing_status (Phase 3 replaces with HMM)
-    regime_state, regime_probs = _PLUMBING_TO_REGIME_PROXY[plumbing.plumbing_status]
-    regime_block = RegimeProxyBlock(
-        regime_state=regime_state,  # type: ignore[arg-type]
-        regime_probs=regime_probs,
-        source="PHASE2_PLUMBING_PROXY_PENDING_HMM",
+    # Phase 3: three-state Gaussian HMM with MAD Winsorization and asymmetric hysteresis
+    regime_block = evaluate_regime_hmm(
+        db,
+        as_of_utc,
+        plumbing_fallback=plumbing.plumbing_status,
     )
 
     positive_corr_crowded = (
         positioning.spy_tlt_corr_60d is not None and positioning.spy_tlt_corr_60d > 0.25
     )
-    basis_stable = bool(fx.triple_selloff.basis_stable) if fx.triple_selloff.basis_stable is not None else True
+    basis_stable = (
+        bool(fx.triple_selloff.basis_stable)
+        if fx.triple_selloff.basis_stable is not None
+        else True
+    )
     deanchor_detail = criticality.macro_deanchor.get("QQQ_VS_REAL10Y")
     deanchor_explosive = (
         deanchor_detail is not None
         and deanchor_detail.bsadf_regime in {"EXPLOSIVE_95", "EXPLOSIVE_99"}
     )
+    policy_backstop_active = bool(policy_backstop_events)
 
-    cross_tags: dict[str, CrossValidationTagLiteral] = {
-        key: _classify_cross_validation_tag(
+    cv_decisions: dict[str, CrossValidationDecision] = {
+        key: evaluate_cross_validation_action(
             detail=detail,
             plumbing_status=plumbing.plumbing_status,
             positive_corr_crowded=positive_corr_crowded,
             basis_stable=basis_stable,
             deanchor_explosive=deanchor_explosive,
+            policy_backstop_active=policy_backstop_active,
         )
         for key, detail in criticality.assets.items()
     }
+    cross_tags: dict[str, CrossValidationTagLiteral] = {
+        key: dec.tag for key, dec in cv_decisions.items()
+    }
+
+    # Strictly read-only kill-switch evaluation (mutate_status=False)
+    thesis_evals = evaluate_all_active_theses(
+        db,
+        as_of_utc,
+        plumbing=plumbing,
+        rates=rates,
+        positioning=positioning,
+        criticality=criticality,
+        policy_backstop_events=policy_backstop_events,
+        mutate_status=False,
+    )
+    risk_controls = RiskControlsReport(
+        cross_validation_decisions=cv_decisions,
+        active_thesis_evaluations=thesis_evals,
+        any_kill_switch_triggered=any(ev.triggered_any for ev in thesis_evals),
+        warnings=[],
+    )
 
     all_warnings: list[DataFreshnessWarning] = [
         *plumbing.warnings,
@@ -119,6 +118,8 @@ def build_facts_payload(
         *fx.warnings,
         *positioning.warnings,
         *criticality.warnings,
+        *regime_block.warnings,
+        *risk_controls.warnings,
     ]
 
     snapshot_id = _make_snapshot_id(as_of_utc, assets)
@@ -128,6 +129,7 @@ def build_facts_payload(
         plumbing_status=plumbing.plumbing_status,
         regime=regime_block,
         cross_validation_tags=cross_tags,
+        risk_controls=risk_controls,
         liquidity_plumbing=plumbing,
         rates_credit=rates,
         fx_offshore=fx,
@@ -135,11 +137,9 @@ def build_facts_payload(
         criticality=criticality,
         data_freshness_warnings=all_warnings,
         metadata={
-            "schema_version": "phase2_v1",
+            "schema_version": "phase3_v1",
             "assets": list(assets),
-            "regime_proxy_note": (
-                "Deterministic plumbing_status proxy pending Phase 3 three-state HMM."
-            ),
+            "regime_source": regime_block.source,
         },
     )
 

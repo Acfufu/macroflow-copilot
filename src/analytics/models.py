@@ -17,6 +17,8 @@ from src.storage.models import (
     BsadfRegimeLiteral,
     PlumbingStatusLiteral,
     RegimeStateLiteral,
+    ThesisDirectionLiteral,
+    ThesisStatusLiteral,
     TrackTypeLiteral,
 )
 
@@ -314,12 +316,166 @@ class CriticalitySummaryReport(BaseModel):
     warnings: list[DataFreshnessWarning] = Field(default_factory=list)
 
 
-class RegimeProxyBlock(BaseModel):
-    """Phase 2 deterministic regime proxy pending Phase 3 three-state HMM."""
+KillSwitchLayerLiteral = Literal[
+    "POLICY_BACKSTOP",
+    "PLUMBING_NORMALIZATION_5D",
+    "CROWDING_WASHOUT_OR_NEG_BUBBLE",
+    "REAL_RATE_CREDIT_DIVERGENCE",
+]
+RegimeSourceLiteral = Literal["HMM_3STATE_GAUSSIAN", "FALLBACK_PLUMBING_PROXY"]
+
+
+class RegimeAssessment(BaseModel):
+    """Phase 3 three-state Gaussian HMM regime assessment with asymmetric hysteresis."""
 
     regime_state: RegimeStateLiteral
+    raw_regime_state: RegimeStateLiteral
     regime_probs: dict[str, float]
-    source: Literal["PHASE2_PLUMBING_PROXY_PENDING_HMM"] = "PHASE2_PLUMBING_PROXY_PENDING_HMM"
+    source: RegimeSourceLiteral
+    pending_regime: RegimeStateLiteral | None = None
+    pending_streak_days: int = 0
+    escalate_confirm_days: int = 2
+    deescalate_confirm_days: int = 5
+    transition_confirmed_today: bool = False
+    feature_zscores: dict[str, float] = Field(default_factory=dict)
+    feature_values: dict[str, float | None] = Field(default_factory=dict)
+    state_risk_scores: dict[str, float] = Field(default_factory=dict)
+    training_window_obs: int = 0
+    training_start_date: date | None = None
+    training_end_date: date | None = None
+    warnings: list[DataFreshnessWarning] = Field(default_factory=list)
+
+
+RegimeProxyBlock = RegimeAssessment
+
+
+class RegimeConfirmationStep(BaseModel):
+    """Single step of the asymmetric escalation/de-escalation confirmation state machine."""
+
+    raw_state: RegimeStateLiteral
+    confirmed_state: RegimeStateLiteral
+    pending_state: RegimeStateLiteral | None = None
+    pending_streak: int = 0
+    transition_confirmed: bool = False
+
+
+class WalkforwardBacktestRow(BaseModel):
+    """One out-of-sample day from the expanding-window causal HMM walk-forward backtest."""
+
+    observation_date: date
+    raw_state: RegimeStateLiteral
+    confirmed_state: RegimeStateLiteral
+    regime_probs: dict[str, float]
+    refit_occurred: bool = False
+
+
+class FaultLineCheckResult(BaseModel):
+    """Validation check for a historical macro stress window."""
+
+    name: str
+    start_date: date
+    end_date: date
+    observations: int
+    reached_non_calm: bool
+    reached_deleveraging: bool
+    peak_state: RegimeStateLiteral | None = None
+    non_calm_days: int = 0
+    deleveraging_days: int = 0
+
+
+class WalkforwardBacktestReport(BaseModel):
+    """Summary and daily trace of the strictly causal 21-day expanding HMM backtest."""
+
+    start_date: date
+    end_date: date
+    total_days: int
+    confirmed_switches: int
+    switches_per_year: float
+    avg_dwell_days: dict[str, float] = Field(default_factory=dict)
+    rows: list[WalkforwardBacktestRow] = Field(default_factory=list)
+    fault_line_checks: list[FaultLineCheckResult] = Field(default_factory=list)
+
+
+class PositionSizingResult(BaseModel):
+    """Volatility-scaled position sizing output linked to criticality cross-validation."""
+
+    account_equity_usd: float
+    max_risk_pct: float
+    horizon_vol: float
+    k_sigma: float
+    effective_vol_band: float
+    direction: ThesisDirectionLiteral
+    cross_validation_tag: CrossValidationTagLiteral | None = None
+    base_notional_usd: float
+    sizing_multiplier: float
+    adjusted_notional_usd: float
+    forbid_chasing_highs: bool = False
+    forbid_naked_short: bool = False
+    hard_constraints: list[str] = Field(default_factory=list)
+    recommended_structure: str = "LINEAR_WITHIN_VOL_BUDGET"
+
+
+class EffectiveBetsAuditResult(BaseModel):
+    """Covariance eigen-decomposition Meucci Effective Number of Bets audit."""
+
+    asset_count: int
+    asset_names: list[str] = Field(default_factory=list)
+    enb_normal: float
+    enb_crisis: float
+    diversification_ratio_normal: float
+    diversification_ratio_crisis: float
+    portfolio_vol_normal: float
+    portfolio_vol_crisis: float
+    crisis_vol_multiplier: float
+    diversification_collapse_pct: float
+    concentration_warning: bool
+    eigen_risk_shares_crisis: list[float] = Field(default_factory=list)
+
+
+class CrossValidationDecision(BaseModel):
+    """Deterministic action output from the criticality & macro-plumbing matrix."""
+
+    asset_key: str
+    tag: CrossValidationTagLiteral
+    linear_long_cap_multiplier: float = 1.0
+    forbid_chasing_highs: bool = False
+    forbid_naked_short: bool = False
+    short_exhaustion_circuit_breaker: bool = False
+    deanchor_priority_warning: bool = False
+    recommended_structure: str = "REGIME_DRIVEN"
+    action_summary: str
+
+
+class KillSwitchLayerResult(BaseModel):
+    """Evaluation outcome for a single macro falsification kill-switch layer."""
+
+    layer: KillSwitchLayerLiteral
+    triggered: bool
+    summary: str
+    metrics: dict[str, Any] = Field(default_factory=dict)
+
+
+class ThesisKillSwitchEvaluation(BaseModel):
+    """Four-layer falsification evaluation for one macro_theses row."""
+
+    thesis_id: str
+    instrument: str
+    direction: ThesisDirectionLiteral
+    current_status: ThesisStatusLiteral
+    triggered_any: bool
+    triggered_layers: list[KillSwitchLayerLiteral] = Field(default_factory=list)
+    layers: list[KillSwitchLayerResult] = Field(default_factory=list)
+    recommended_status: ThesisStatusLiteral
+    status_mutated: bool = False
+
+
+class RiskControlsReport(BaseModel):
+    """Snapshot-level risk gating and read-only kill-switch summary."""
+
+    cross_validation_decisions: dict[str, CrossValidationDecision] = Field(default_factory=dict)
+    active_thesis_evaluations: list[ThesisKillSwitchEvaluation] = Field(default_factory=list)
+    any_kill_switch_triggered: bool = False
+    warnings: list[DataFreshnessWarning] = Field(default_factory=list)
 
 
 class FactsPayload(BaseModel):
@@ -328,8 +484,9 @@ class FactsPayload(BaseModel):
     snapshot_id: str
     as_of_timestamp: datetime
     plumbing_status: PlumbingStatusLiteral
-    regime: RegimeProxyBlock
+    regime: RegimeAssessment
     cross_validation_tags: dict[str, CrossValidationTagLiteral] = Field(default_factory=dict)
+    risk_controls: RiskControlsReport | None = None
     liquidity_plumbing: LiquidityPlumbingReport
     rates_credit: RatesCreditReport
     fx_offshore: FxOffshoreReport
