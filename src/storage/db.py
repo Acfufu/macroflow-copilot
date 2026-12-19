@@ -11,7 +11,13 @@ from typing import Any
 import duckdb
 
 from src.config.series_registry import assert_allowed_net_liquidity_series
-from src.storage.models import RawSeriesRecord, ensure_utc_timestamp
+from src.storage.models import (
+    BsadfCriticalValueRecord,
+    CriticalitySignalRecord,
+    FactsSnapshotRecord,
+    RawSeriesRecord,
+    ensure_utc_timestamp,
+)
 
 SCHEMA_SQL_PATH = Path(__file__).with_name("schema.sql")
 
@@ -228,3 +234,229 @@ class MacroFlowDB:
         escaped = str(output_path).replace("'", "''")
         self.conn.execute(f"COPY {table_name} TO '{escaped}' (FORMAT PARQUET)")
         return output_path
+
+    def upsert_bsadf_critical_values(
+        self,
+        records: Sequence[BsadfCriticalValueRecord],
+    ) -> int:
+        """Idempotently upsert offline Wild Bootstrap critical values."""
+        if not records:
+            return 0
+        computed_at = datetime.now(UTC)
+        payload = [
+            (
+                rec.series_id,
+                rec.as_of_date,
+                rec.window_size,
+                rec.r0,
+                rec.bootstrap_replications,
+                rec.cv_90,
+                rec.cv_95,
+                rec.cv_99,
+                computed_at,
+            )
+            for rec in records
+        ]
+        self.conn.executemany(
+            """
+            INSERT INTO bsadf_critical_values (
+                series_id, as_of_date, window_size, r0, bootstrap_replications,
+                cv_90, cv_95, cv_99, computed_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+            ON CONFLICT (series_id, as_of_date)
+            DO UPDATE SET
+                window_size = EXCLUDED.window_size,
+                r0 = EXCLUDED.r0,
+                bootstrap_replications = EXCLUDED.bootstrap_replications,
+                cv_90 = EXCLUDED.cv_90,
+                cv_95 = EXCLUDED.cv_95,
+                cv_99 = EXCLUDED.cv_99,
+                computed_at = EXCLUDED.computed_at
+            """,
+            payload,
+        )
+        return len(payload)
+
+    def query_latest_bsadf_cv(
+        self,
+        series_id: str,
+        as_of_date: date,
+    ) -> BsadfCriticalValueRecord | None:
+        """Return latest cached BSADF critical values with ``as_of_date <= target``."""
+        row = self.conn.execute(
+            """
+            SELECT series_id, as_of_date, window_size, r0, bootstrap_replications,
+                   cv_90, cv_95, cv_99
+            FROM bsadf_critical_values
+            WHERE series_id = ? AND as_of_date <= ?
+            ORDER BY as_of_date DESC
+            LIMIT 1
+            """,
+            [series_id, as_of_date],
+        ).fetchone()
+        if row is None:
+            return None
+        return BsadfCriticalValueRecord(
+            series_id=row[0],
+            as_of_date=row[1],
+            window_size=int(row[2]),
+            r0=float(row[3]),
+            bootstrap_replications=int(row[4]),
+            cv_90=float(row[5]),
+            cv_95=float(row[6]),
+            cv_99=float(row[7]),
+        )
+
+    def upsert_criticality_signals(
+        self,
+        records: Sequence[CriticalitySignalRecord],
+    ) -> int:
+        """Idempotently upsert daily BSADF/LPPLS criticality signals."""
+        if not records:
+            return 0
+        computed_at = datetime.now(UTC)
+        payload = [
+            (
+                rec.series_id,
+                rec.track_type,
+                rec.as_of_date,
+                rec.bsadf_stat,
+                rec.bsadf_cv95,
+                rec.bsadf_cv99,
+                rec.bsadf_regime,
+                rec.lppls_pos_ci,
+                rec.lppls_neg_ci,
+                rec.lppls_tc_median_days,
+                (
+                    json.dumps(list(rec.lppls_tc_iqr_days))
+                    if rec.lppls_tc_iqr_days is not None
+                    else None
+                ),
+                rec.valid_windows_count,
+                rec.total_windows_count,
+                computed_at,
+            )
+            for rec in records
+        ]
+        self.conn.executemany(
+            """
+            INSERT INTO criticality_signals (
+                series_id, track_type, as_of_date, bsadf_stat, bsadf_cv95, bsadf_cv99,
+                bsadf_regime, lppls_pos_ci, lppls_neg_ci, lppls_tc_median_days,
+                lppls_tc_iqr_days, valid_windows_count, total_windows_count, computed_at
+            )
+            VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?, ?, CAST(? AS JSON), ?, ?, ?)
+            ON CONFLICT (series_id, as_of_date)
+            DO UPDATE SET
+                track_type = EXCLUDED.track_type,
+                bsadf_stat = EXCLUDED.bsadf_stat,
+                bsadf_cv95 = EXCLUDED.bsadf_cv95,
+                bsadf_cv99 = EXCLUDED.bsadf_cv99,
+                bsadf_regime = EXCLUDED.bsadf_regime,
+                lppls_pos_ci = EXCLUDED.lppls_pos_ci,
+                lppls_neg_ci = EXCLUDED.lppls_neg_ci,
+                lppls_tc_median_days = EXCLUDED.lppls_tc_median_days,
+                lppls_tc_iqr_days = EXCLUDED.lppls_tc_iqr_days,
+                valid_windows_count = EXCLUDED.valid_windows_count,
+                total_windows_count = EXCLUDED.total_windows_count,
+                computed_at = EXCLUDED.computed_at
+            """,
+            payload,
+        )
+        return len(payload)
+
+    def query_criticality_history(
+        self,
+        series_id: str,
+        as_of_date: date,
+        lookback_rows: int = 30,
+    ) -> list[CriticalitySignalRecord]:
+        """Return trailing criticality signals up to ``as_of_date`` in chronological ASC order."""
+        rows = self.conn.execute(
+            """
+            SELECT series_id, track_type, as_of_date, bsadf_stat, bsadf_cv95, bsadf_cv99,
+                   bsadf_regime, lppls_pos_ci, lppls_neg_ci, lppls_tc_median_days,
+                   lppls_tc_iqr_days, valid_windows_count, total_windows_count
+            FROM criticality_signals
+            WHERE series_id = ? AND as_of_date <= ?
+            ORDER BY as_of_date DESC
+            LIMIT ?
+            """,
+            [series_id, as_of_date, lookback_rows],
+        ).fetchall()
+        results: list[CriticalitySignalRecord] = []
+        for r in reversed(rows):
+            iqr_raw = r[10]
+            iqr_val: tuple[float, float] | None = None
+            if iqr_raw is not None:
+                parsed = json.loads(iqr_raw) if isinstance(iqr_raw, str) else iqr_raw
+                if isinstance(parsed, (list, tuple)) and len(parsed) == 2:
+                    iqr_val = (float(parsed[0]), float(parsed[1]))
+            results.append(
+                CriticalitySignalRecord(
+                    series_id=r[0],
+                    track_type=r[1],
+                    as_of_date=r[2],
+                    bsadf_stat=r[3],
+                    bsadf_cv95=r[4],
+                    bsadf_cv99=r[5],
+                    bsadf_regime=r[6],
+                    lppls_pos_ci=r[7],
+                    lppls_neg_ci=r[8],
+                    lppls_tc_median_days=r[9],
+                    lppls_tc_iqr_days=iqr_val,
+                    valid_windows_count=int(r[11]),
+                    total_windows_count=int(r[12]),
+                )
+            )
+        return results
+
+    def upsert_facts_snapshot(self, record: FactsSnapshotRecord) -> None:
+        """Idempotently store an immutable facts_payload snapshot."""
+        self.conn.execute(
+            """
+            INSERT INTO facts_snapshots (
+                snapshot_id, as_of_timestamp, regime_state, regime_probs, plumbing_status, payload
+            )
+            VALUES (?, ?, ?, CAST(? AS JSON), ?, CAST(? AS JSON))
+            ON CONFLICT (snapshot_id)
+            DO UPDATE SET
+                as_of_timestamp = EXCLUDED.as_of_timestamp,
+                regime_state = EXCLUDED.regime_state,
+                regime_probs = EXCLUDED.regime_probs,
+                plumbing_status = EXCLUDED.plumbing_status,
+                payload = EXCLUDED.payload
+            """,
+            [
+                record.snapshot_id,
+                ensure_utc_timestamp(record.as_of_timestamp),
+                record.regime_state,
+                json.dumps(record.regime_probs, ensure_ascii=False, sort_keys=True),
+                record.plumbing_status,
+                json.dumps(record.payload, ensure_ascii=False, sort_keys=True, default=str),
+            ],
+        )
+
+    def get_latest_facts_snapshot(self) -> FactsSnapshotRecord | None:
+        """Return the most recent facts_snapshots row by as_of_timestamp."""
+        row = self.conn.execute(
+            """
+            SELECT snapshot_id, as_of_timestamp, regime_state, regime_probs, plumbing_status, payload
+            FROM facts_snapshots
+            ORDER BY as_of_timestamp DESC
+            LIMIT 1
+            """
+        ).fetchone()
+        if row is None:
+            return None
+        probs = json.loads(row[3]) if isinstance(row[3], str) else (row[3] or {})
+        payload = json.loads(row[5]) if isinstance(row[5], str) else (row[5] or {})
+        return FactsSnapshotRecord(
+            snapshot_id=row[0],
+            as_of_timestamp=_to_utc(row[1]),
+            regime_state=row[2],
+            regime_probs=probs,
+            plumbing_status=row[4],
+            payload=payload,
+        )

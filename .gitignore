@@ -3,12 +3,14 @@
 .env.*
 !.env.example
 
-# Local DuckDB & Parquet data artifacts (NEVER commit)
+# Local DuckDB, Parquet & snapshot data artifacts (NEVER commit)
+data/
 *.duckdb
 *.duckdb.wal
 *.duckdb.tmp
 *.parquet
 data/raw/
+data/snapshots/
 
 # Logs
 logs/

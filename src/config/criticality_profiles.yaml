@@ -20,6 +20,8 @@ profiles:
       min_oscillation_O: 2.5
       min_rel_amplitude: 0.05
       tc_denom_floor_days: 3
+      tc_horizon_frac: 0.20
+      tc_horizon_max_days: 60
       max_rel_err: 0.05
       ci_warn: 0.35
       ci_strong: 0.60
@@ -53,6 +55,8 @@ profiles:
       min_oscillation_O: 2.5
       min_rel_amplitude: 0.05
       tc_denom_floor_days: 3
+      tc_horizon_frac: 0.20
+      tc_horizon_max_days: 75
       max_rel_err: 0.04
       ci_warn: 0.30
       ci_strong: 0.55
@@ -90,6 +94,8 @@ profiles:
       min_oscillation_O: 2.0
       min_rel_amplitude: 0.05
       tc_denom_floor_days: 3
+      tc_horizon_frac: 0.15
+      tc_horizon_max_days: 45
       max_rel_err: 0.025
       ci_warn: 0.40
       ci_strong: 0.65
@@ -123,6 +129,8 @@ profiles:
       min_oscillation_O: 3.0
       min_rel_amplitude: 0.05
       tc_denom_floor_days: 3
+      tc_horizon_frac: 0.20
+      tc_horizon_max_days: 90
       max_rel_err: 0.12
       ci_warn: 0.45
       ci_strong: 0.70

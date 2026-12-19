@@ -141,22 +141,13 @@ class NyFedMarketsIngestor(BaseIngestor):
             sleeper=sleeper if sleeper is not None else __import__("time").sleep,
         )
 
-    def fetch_reference_rate(self, rate_name: str, last_n: int = 30) -> list[RawSeriesRecord]:
-        """Fetch SOFR, EFFR, TGCR, or BGCR with full percentiles and volume metadata."""
-        name = rate_name.strip().lower()
-        route_map = {
-            "sofr": ("secured/sofr", "NYFED:SOFR", ReleaseScheduleRule.NYFED_RATE_NEXT_BIZ_0800_ET),
-            "tgcr": ("secured/tgcr", "NYFED:TGCR", ReleaseScheduleRule.NYFED_RATE_NEXT_BIZ_0800_ET),
-            "bgcr": ("secured/bgcr", "NYFED:BGCR", ReleaseScheduleRule.NYFED_RATE_NEXT_BIZ_0800_ET),
-            "effr": ("unsecured/effr", "NYFED:EFFR", ReleaseScheduleRule.NYFED_EFFR_NEXT_BIZ_0900_ET),
-        }
-        if name not in route_map:
-            raise ValueError(f"Unsupported NY Fed rate: {rate_name!r}")
-        endpoint_path, series_id, release_rule = route_map[name]
-        url = f"{self.settings.nyfed_api_base_url}/rates/{endpoint_path}/last/{last_n}.json"
-        payload = self.get_json(url)
+    def _parse_reference_rate_records(
+        self,
+        payload: dict[str, Any],
+        series_id: str,
+        release_rule: ReleaseScheduleRule,
+    ) -> list[RawSeriesRecord]:
         envelope = _RateEnvelope.model_validate(payload)
-
         records: list[RawSeriesRecord] = []
         for row in envelope.refRates:
             _check_percentile_monotonicity(row)
@@ -191,50 +182,68 @@ class NyFedMarketsIngestor(BaseIngestor):
             )
         return records
 
-    def fetch_repo_operations(self, last_n: int = 30) -> list[RawSeriesRecord]:
-        """Fetch Repo (SRF) and Reverse Repo (ON RRP) operations strictly separated.
+    def _rate_route(self, rate_name: str) -> tuple[str, str, ReleaseScheduleRule]:
+        name = rate_name.strip().lower()
+        route_map = {
+            "sofr": ("secured/sofr", "NYFED:SOFR", ReleaseScheduleRule.NYFED_RATE_NEXT_BIZ_0800_ET),
+            "tgcr": ("secured/tgcr", "NYFED:TGCR", ReleaseScheduleRule.NYFED_RATE_NEXT_BIZ_0800_ET),
+            "bgcr": ("secured/bgcr", "NYFED:BGCR", ReleaseScheduleRule.NYFED_RATE_NEXT_BIZ_0800_ET),
+            "effr": ("unsecured/effr", "NYFED:EFFR", ReleaseScheduleRule.NYFED_EFFR_NEXT_BIZ_0900_ET),
+        }
+        if name not in route_map:
+            raise ValueError(f"Unsupported NY Fed rate: {rate_name!r}")
+        return route_map[name]
 
-        NY Fed serves SRF Repo at ``/rp/repo/all/results/last/{n}.json`` and ON RRP
-        Reverse Repo at ``/rp/reverserepo/all/results/last/{n}.json``. Both return
-        ``totalAmtAccepted`` in raw USD dollars, converted via ``× 1e-6`` to canonical
-        ``USD_MILLIONS`` with ``raw_unit='USD'``. Zero-takeup days are preserved as ``0.0``.
+    def fetch_reference_rate(self, rate_name: str, last_n: int = 30) -> list[RawSeriesRecord]:
+        """Fetch SOFR, EFFR, TGCR, or BGCR with full percentiles and volume metadata."""
+        endpoint_path, series_id, release_rule = self._rate_route(rate_name)
+        url = f"{self.settings.nyfed_api_base_url}/rates/{endpoint_path}/last/{last_n}.json"
+        payload = self.get_json(url)
+        return self._parse_reference_rate_records(payload, series_id, release_rule)
+
+    def fetch_reference_rate_range(
+        self,
+        rate_name: str,
+        start_date: date,
+        end_date: date,
+    ) -> list[RawSeriesRecord]:
+        """Fetch SOFR, EFFR, TGCR, or BGCR across an explicit date range."""
+        endpoint_path, series_id, release_rule = self._rate_route(rate_name)
+        url = f"{self.settings.nyfed_api_base_url}/rates/{endpoint_path}/search.json"
+        payload = self.get_json(
+            url,
+            params={
+                "startDate": start_date.isoformat(),
+                "endDate": end_date.isoformat(),
+            },
+        )
+        return self._parse_reference_rate_records(payload, series_id, release_rule)
+
+    @staticmethod
+    def _aggregate_repo_operations(ops_raw: list[dict[str, Any]]) -> list[RawSeriesRecord]:
+        """Aggregate raw Repo/SRF and Reverse Repo/ON RRP operations by observation date.
+
+        When ``operationId`` is present, duplicate entries with the same
+        ``(op_type, operationDate, operationId)`` are deduplicated. When
+        ``operationId`` is missing or blank, every distinct entry is preserved
+        so morning and afternoon SRF operations (even with equal amounts) are
+        always summed rather than overwritten.
         """
-        urls = [
-            f"{self.settings.nyfed_api_base_url}/rp/repo/all/results/last/{last_n}.json",
-            f"{self.settings.nyfed_api_base_url}/rp/reverserepo/all/results/last/{last_n}.json",
-        ]
-        ops_raw: list[dict[str, Any]] = []
-        repo_ok = False
-        for url in urls:
-            try:
-                payload = self.get_json(url)
-            except IngestionError:
-                # Tolerate missing secondary endpoint in unit tests or transient 404
-                if repo_ok:
-                    continue
-                raise
-            envelope = _RepoEnvelope.model_validate(payload)
-            batch = envelope.repo.get("operations")
-            if not isinstance(batch, list):
-                raise SchemaDriftError(
-                    f"NY Fed repo payload at {url} missing 'repo.operations' list"
-                )
-            ops_raw.extend(batch)
-            repo_ok = True
-
         srf_by_date: dict[date, float] = defaultdict(float)
         onrrp_by_date: dict[date, float] = defaultdict(float)
         srf_counts: dict[date, int] = defaultdict(int)
         onrrp_counts: dict[date, int] = defaultdict(int)
-        seen_ops: set[tuple[str, date, str]] = set()
+        seen_op_ids: set[tuple[str, date, str]] = set()
 
         for item in ops_raw:
             row = NyFedRepoOpRow.model_validate(item)
             op_type = row.operationType.strip().lower()
-            dedup_key = (op_type, row.operationDate, row.operationId or str(row.totalAmtAccepted))
-            if dedup_key in seen_ops:
-                continue
-            seen_ops.add(dedup_key)
+            op_id = (row.operationId or "").strip()
+            if op_id:
+                dedup_key = (op_type, row.operationDate, op_id)
+                if dedup_key in seen_op_ids:
+                    continue
+                seen_op_ids.add(dedup_key)
             amt_usd = row.totalAmtAccepted if row.totalAmtAccepted is not None else 0.0
             if "reverse" in op_type:
                 onrrp_by_date[row.operationDate] += amt_usd
@@ -286,6 +295,67 @@ class NyFedMarketsIngestor(BaseIngestor):
                 )
             )
         return records
+
+    def _fetch_repo_urls(
+        self,
+        url_specs: list[tuple[str, dict[str, Any] | None]],
+    ) -> list[RawSeriesRecord]:
+        ops_raw: list[dict[str, Any]] = []
+        repo_ok = False
+        for url, params in url_specs:
+            try:
+                payload = self.get_json(url, params=params)
+            except IngestionError:
+                # Tolerate missing secondary endpoint in unit tests or transient 404
+                if repo_ok:
+                    continue
+                raise
+            envelope = _RepoEnvelope.model_validate(payload)
+            batch = envelope.repo.get("operations")
+            if not isinstance(batch, list):
+                raise SchemaDriftError(
+                    f"NY Fed repo payload at {url} missing 'repo.operations' list"
+                )
+            ops_raw.extend(batch)
+            repo_ok = True
+        return self._aggregate_repo_operations(ops_raw)
+
+    def fetch_repo_operations(self, last_n: int = 30) -> list[RawSeriesRecord]:
+        """Fetch Repo (SRF) and Reverse Repo (ON RRP) operations strictly separated.
+
+        NY Fed serves SRF Repo at ``/rp/repo/all/results/last/{n}.json`` and ON RRP
+        Reverse Repo at ``/rp/reverserepo/all/results/last/{n}.json``. Both return
+        ``totalAmtAccepted`` in raw USD dollars, converted via ``× 1e-6`` to canonical
+        ``USD_MILLIONS`` with ``raw_unit='USD'``. Zero-takeup days are preserved as ``0.0``.
+        """
+        urls = [
+            (f"{self.settings.nyfed_api_base_url}/rp/repo/all/results/last/{last_n}.json", None),
+            (
+                f"{self.settings.nyfed_api_base_url}/rp/reverserepo/all/results/last/{last_n}.json",
+                None,
+            ),
+        ]
+        return self._fetch_repo_urls(urls)
+
+    def fetch_repo_operations_range(
+        self,
+        start_date: date,
+        end_date: date,
+    ) -> list[RawSeriesRecord]:
+        """Fetch Repo (SRF) and Reverse Repo (ON RRP) operations over a date range.
+
+        Ensures complete multi-operation daily sums (morning + afternoon) and full
+        business-day coverage for 20-day SRF peak calculation and historical backfill.
+        """
+        params = {
+            "startDate": start_date.isoformat(),
+            "endDate": end_date.isoformat(),
+        }
+        urls = [
+            (f"{self.settings.nyfed_api_base_url}/rp/repo/all/results/search.json", params),
+            (f"{self.settings.nyfed_api_base_url}/rp/reverserepo/all/results/search.json", params),
+        ]
+        return self._fetch_repo_urls(urls)
 
     def fetch_soma_summary(self) -> list[RawSeriesRecord]:
         """Fetch SOMA weekly holdings summary normalized from raw USD to USD_MILLIONS."""
