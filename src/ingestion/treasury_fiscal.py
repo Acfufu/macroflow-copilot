@@ -120,7 +120,7 @@ class TreasuryFiscalIngestor(BaseIngestor):
         self,
         url: str,
         base_params: dict[str, Any],
-        page_size: int = 100,
+        page_size: int = 1000,
     ) -> list[dict[str, Any]]:
         collected: list[dict[str, Any]] = []
         page_num = 1
@@ -166,33 +166,44 @@ class TreasuryFiscalIngestor(BaseIngestor):
 
         raw_rows = self._fetch_all_pages(self.settings.treasury_dts_url, params)
 
-        # Deduplicate per date while preferring explicit Closing Balance row
-        chosen: dict[date, tuple[int, DtsCashRow]] = {}
+        # Deduplicate per date across all 3 official TGA historical naming eras:
+        #   3: "Treasury General Account (TGA) Closing Balance" (2022-04+)
+        #   2: "Treasury General Account (TGA)" (2021-10..2022-04 transition)
+        #   1: "Federal Reserve Account" (pre-2021-10 historical naming)
+        chosen: dict[date, tuple[int, str, DtsCashRow]] = {}
         for item in raw_rows:
             row = DtsCashRow.model_validate(item)
             acct = row.account_type.strip().lower()
-            if "treasury general account" not in acct and "tga" not in acct:
+            if "opening balance" in acct or "total operating balance" in acct:
                 continue
-            if "closing balance" in acct:
+            if "treasury general account" in acct and "closing balance" in acct:
+                priority = 3
+                era = "POST_2022_CLOSING"
+                val_candidate = (
+                    row.close_today_bal if row.close_today_bal is not None else row.open_today_bal
+                )
+            elif "treasury general account" in acct or "tga" in acct:
                 priority = 2
-                val_candidate = row.close_today_bal if row.close_today_bal is not None else row.open_today_bal
-            elif "opening balance" in acct:
-                continue
-            else:
-                priority = 1
+                era = "TRANSITION_TGA"
                 val_candidate = row.close_today_bal
-            if val_candidate is None and priority == 1:
+            elif "federal reserve account" in acct and "total" not in acct:
+                priority = 1
+                era = "PRE_2021_FED_RESERVE_ACCT"
+                val_candidate = row.close_today_bal
+            else:
+                continue
+            if val_candidate is None and priority < 3:
                 continue
             prev = chosen.get(row.record_date)
             if prev is None or priority > prev[0]:
-                chosen[row.record_date] = (priority, row)
+                chosen[row.record_date] = (priority, era, row)
 
         records: list[RawSeriesRecord] = []
-        for obs_dt, (priority, row) in sorted(chosen.items()):
+        for obs_dt, (priority, era, row) in sorted(chosen.items()):
             raw_bal = (
                 row.close_today_bal
                 if row.close_today_bal is not None
-                else (row.open_today_bal if priority == 2 else None)
+                else (row.open_today_bal if priority == 3 else None)
             )
             norm_val, mult = normalize_value(
                 raw_bal, RawUnit.USD_MILLIONS, CanonicalUnit.USD_MILLIONS
@@ -211,6 +222,7 @@ class TreasuryFiscalIngestor(BaseIngestor):
                         "canonical_unit": CanonicalUnit.USD_MILLIONS.value,
                         "unit_multiplier": mult,
                         "account_type": row.account_type,
+                        "tga_naming_era": era,
                     },
                 )
             )

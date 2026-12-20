@@ -751,6 +751,127 @@ def test_market_prices_us10y_reuses_fred_dgs10(test_settings: Settings) -> None:
             mkt.fetch_equity_daily("US10Y", date(2025, 1, 1), date(2025, 1, 10))
 
 
+def test_treasury_dts_historical_account_names_and_priority(test_settings: Settings) -> None:
+    def handler(req: httpx.Request) -> httpx.Response:
+        return httpx.Response(
+            200,
+            json={
+                "meta": {"total-pages": 1},
+                "data": [
+                    # Pre-2021-10 historical naming: Federal Reserve Account
+                    {
+                        "record_date": "2021-09-30",
+                        "account_type": "Federal Reserve Account",
+                        "close_today_bal": "215000",
+                        "open_today_bal": "210000",
+                    },
+                    {
+                        "record_date": "2021-09-30",
+                        "account_type": "Total Operating Balance",
+                        "close_today_bal": "999999",
+                    },
+                    # Transition naming 2021-10..2022-04: Treasury General Account (TGA)
+                    {
+                        "record_date": "2021-10-01",
+                        "account_type": "Treasury General Account (TGA)",
+                        "close_today_bal": "195000",
+                    },
+                    # Same-day clash: Closing Balance (priority 3) beats Opening Balance (ignored) & TGA (priority 2)
+                    {
+                        "record_date": "2022-04-18",
+                        "account_type": "Treasury General Account (TGA) Opening Balance",
+                        "close_today_bal": "null",
+                        "open_today_bal": "500000",
+                    },
+                    {
+                        "record_date": "2022-04-18",
+                        "account_type": "Treasury General Account (TGA)",
+                        "close_today_bal": "610000",
+                    },
+                    {
+                        "record_date": "2022-04-18",
+                        "account_type": "Treasury General Account (TGA) Closing Balance",
+                        "close_today_bal": "625000",
+                    },
+                ],
+            },
+        )
+
+    with TreasuryFiscalIngestor(test_settings, client=make_mock_client(handler)) as trs:
+        recs = trs.fetch_dts_tga(start_date=date(2021, 9, 30), end_date=date(2022, 4, 18))
+
+    by_date = {r.observation_date: r for r in recs}
+    assert len(by_date) == 3
+    assert by_date[date(2021, 9, 30)].value == pytest.approx(215000.0)
+    assert by_date[date(2021, 9, 30)].metadata["tga_naming_era"] == "PRE_2021_FED_RESERVE_ACCT"
+    assert by_date[date(2021, 10, 1)].value == pytest.approx(195000.0)
+    assert by_date[date(2021, 10, 1)].metadata["tga_naming_era"] == "TRANSITION_TGA"
+    assert by_date[date(2022, 4, 18)].value == pytest.approx(625000.0)
+    assert by_date[date(2022, 4, 18)].metadata["tga_naming_era"] == "POST_2022_CLOSING"
+
+
+def test_nyfed_repo_overnight_vs_term_split_and_zero_fill_safety_lock() -> None:
+    from src.ingestion.nyfed_markets import fill_zero_repo_business_days
+
+    ops_raw = [
+        # 2019-09-17: Overnight Repo ($53.15B) + Term Repo ($10B) -> value MUST be 53,150.0 ONLY!
+        {
+            "operationDate": "2019-09-17",
+            "operationId": "OP-ON-1",
+            "operationType": "Repo",
+            "term": "Overnight",
+            "totalAmtAccepted": 53_150_000_000,
+        },
+        {
+            "operationDate": "2019-09-17",
+            "operationId": "OP-TERM-1",
+            "operationType": "Repo",
+            "term": "14-Day",
+            "totalAmtAccepted": 10_000_000_000,
+        },
+        # 2019-09-19: Term-only day ($20B) -> value=0.0, term_repo_usd_m=20,000.0, preserved!
+        {
+            "operationDate": "2019-09-19",
+            "operationId": "OP-TERM-2",
+            "operationType": "Repo",
+            "term": "28-Day",
+            "totalAmtAccepted": 20_000_000_000,
+        },
+    ]
+    base_recs = NyFedMarketsIngestor._aggregate_repo_operations(ops_raw)
+    srf_base = {r.observation_date: r for r in base_recs if r.series_id == "NYFED:SRF_TAKEUP"}
+    assert srf_base[date(2019, 9, 17)].value == pytest.approx(53_150.0)
+    assert srf_base[date(2019, 9, 17)].metadata["overnight_repo_usd_m"] == pytest.approx(53_150.0)
+    assert srf_base[date(2019, 9, 17)].metadata["term_repo_usd_m"] == pytest.approx(10_000.0)
+    assert srf_base[date(2019, 9, 17)].metadata["total_repo_usd_m"] == pytest.approx(63_150.0)
+    assert srf_base[date(2019, 9, 17)].metadata["facility_era"] == "PRE_SRF_TEMP_REPO"
+    assert srf_base[date(2019, 9, 19)].value == pytest.approx(0.0)
+    assert srf_base[date(2019, 9, 19)].metadata["term_repo_usd_m"] == pytest.approx(20_000.0)
+
+    # Zero-fill across Mon 2019-09-16 .. Sun 2019-09-22 (5 US biz days; skip Sat/Sun)
+    filled = fill_zero_repo_business_days(
+        base_recs,
+        start_date=date(2019, 9, 16),
+        end_date=date(2019, 9, 22),
+        series_ids=("NYFED:SRF_TAKEUP",),
+    )
+    srf_rows = [r for r in filled if r.series_id == "NYFED:SRF_TAKEUP"]
+    # EXACTLY 5 rows (NO duplicate 0.0 on 2019-09-17 or 2019-09-19!)
+    assert [r.observation_date for r in srf_rows] == [
+        date(2019, 9, 16),
+        date(2019, 9, 17),
+        date(2019, 9, 18),
+        date(2019, 9, 19),
+        date(2019, 9, 20),
+    ]
+    by_d = {r.observation_date: r for r in srf_rows}
+    assert by_d[date(2019, 9, 16)].value == pytest.approx(0.0)
+    assert by_d[date(2019, 9, 16)].metadata["zero_filled_no_operation"] is True
+    assert by_d[date(2019, 9, 17)].value == pytest.approx(53_150.0)
+    assert by_d[date(2019, 9, 17)].metadata["zero_filled_no_operation"] is False
+    assert by_d[date(2019, 9, 19)].metadata["zero_filled_no_operation"] is False
+
+
 @pytest.mark.live
 def test_live_30d_ingestion_smoke() -> None:
     """Opt-in live 30-day smoke test (run via: uv run pytest -m live)."""

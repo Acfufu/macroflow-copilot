@@ -71,9 +71,14 @@ def run_historical_backfill(
     cfg = settings or Settings()
     end_dt = date.today()
     start_dt = start_date if start_date is not None else end_dt - timedelta(days=int(years * 366))
-    dts_start = end_dt - timedelta(days=365)
-    btc_start = end_dt - timedelta(days=max(1200, int(min(years, 4) * 366)))
-    cftc_start = end_dt - timedelta(days=int(3.5 * 366))
+    dts_start = start_dt if start_date is not None else end_dt - timedelta(days=365)
+    repo_start = start_dt if start_date is not None else end_dt - timedelta(days=120)
+    btc_start = start_dt if start_date is not None else end_dt - timedelta(days=max(1200, int(min(years, 4) * 366)))
+    cftc_start = (
+        date(2015, 1, 1)
+        if (start_date is not None and start_date <= date(2019, 1, 1))
+        else end_dt - timedelta(days=int(3.5 * 366))
+    )
     warnings: dict[str, str] = {}
     errors: dict[str, str] = {}
     inserted_counts: dict[str, int] = {}
@@ -110,12 +115,15 @@ def run_historical_backfill(
 
             t0 = time.perf_counter()
             try:
-                repo_start = end_dt - timedelta(days=120)
-                recs = nyfed.fetch_repo_operations_range(repo_start, end_dt)
+                recs = nyfed.fetch_repo_operations_range(
+                    repo_start,
+                    end_dt,
+                    fill_zero_business_days=(start_date is not None),
+                )
                 srf_dates = {
                     r.observation_date for r in recs if r.series_id == "NYFED:SRF_TAKEUP"
                 }
-                if len(srf_dates) < 20:
+                if len(srf_dates) < 20 and start_date is None:
                     fallback = nyfed.fetch_repo_operations(last_n=100)
                     recs = fallback if len(fallback) >= len(recs) else recs
                     warnings["nyfed_repo_ops"] = (
