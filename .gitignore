@@ -41,3 +41,5 @@ web/out/
 # OS & editor artifacts
 .DS_Store
 Thumbs.db
+
+*.tsbuildinfo
