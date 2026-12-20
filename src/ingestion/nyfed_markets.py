@@ -344,18 +344,34 @@ class NyFedMarketsIngestor(BaseIngestor):
     ) -> list[RawSeriesRecord]:
         """Fetch Repo (SRF) and Reverse Repo (ON RRP) operations over a date range.
 
-        Ensures complete multi-operation daily sums (morning + afternoon) and full
-        business-day coverage for 20-day SRF peak calculation and historical backfill.
+        Queries NY Fed's official ``/rp/results/search.json`` route with
+        ``startDate``, ``endDate``, and ``operationTypes`` parameters (filtering
+        is also enforced client-side inside ``_aggregate_repo_operations``).
+        Falls back gracefully to ``/last/100.json`` on HTTP 400/404.
         """
-        params = {
-            "startDate": start_date.isoformat(),
-            "endDate": end_date.isoformat(),
-        }
-        urls = [
-            (f"{self.settings.nyfed_api_base_url}/rp/repo/all/results/search.json", params),
-            (f"{self.settings.nyfed_api_base_url}/rp/reverserepo/all/results/search.json", params),
+        search_url = f"{self.settings.nyfed_api_base_url}/rp/results/search.json"
+        urls: list[tuple[str, dict[str, Any] | None]] = [
+            (
+                search_url,
+                {
+                    "startDate": start_date.isoformat(),
+                    "endDate": end_date.isoformat(),
+                    "operationTypes": "Repo",
+                },
+            ),
+            (
+                search_url,
+                {
+                    "startDate": start_date.isoformat(),
+                    "endDate": end_date.isoformat(),
+                    "operationTypes": "Reverse Repo",
+                },
+            ),
         ]
-        return self._fetch_repo_urls(urls)
+        try:
+            return self._fetch_repo_urls(urls)
+        except IngestionError:
+            return self.fetch_repo_operations(last_n=100)
 
     def fetch_soma_summary(self) -> list[RawSeriesRecord]:
         """Fetch SOMA weekly holdings summary normalized from raw USD to USD_MILLIONS."""

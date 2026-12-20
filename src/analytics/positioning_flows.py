@@ -4,7 +4,7 @@ from __future__ import annotations
 
 import math
 from collections.abc import Sequence
-from datetime import date, datetime
+from datetime import date, datetime, timedelta
 
 import numpy as np
 
@@ -17,6 +17,7 @@ from src.analytics.models import (
     RiskParityDeleveragingResult,
     RiskParityState,
 )
+from src.ingestion.base import is_us_business_day
 from src.storage.db import MacroFlowDB
 from src.storage.models import RawSeriesRecord
 
@@ -218,13 +219,18 @@ def _period_return(records: Sequence[RawSeriesRecord], period_start: date) -> fl
 
 
 def _business_days_remaining_in_month(as_of_dt: date) -> int:
-    """Count remaining weekday business days after as_of_dt within the same calendar month."""
+    """Count remaining US business days in ``[as_of_dt, next_month)`` excluding federal holidays."""
     if as_of_dt.month == 12:
         next_month = date(as_of_dt.year + 1, 1, 1)
     else:
         next_month = date(as_of_dt.year, as_of_dt.month + 1, 1)
-    # Count weekday dates in [as_of_dt, next_month) including as_of_dt if weekday -> T-1 on last day
-    return int(np.busday_count(as_of_dt, next_month))
+    count = 0
+    cur = as_of_dt
+    while cur < next_month:
+        if is_us_business_day(cur):
+            count += 1
+        cur += timedelta(days=1)
+    return count
 
 
 def evaluate_month_end_rebalance(

@@ -15,7 +15,9 @@ from src.storage.models import (
     BsadfCriticalValueRecord,
     CriticalitySignalRecord,
     FactsSnapshotRecord,
+    MacroThesisRecord,
     RawSeriesRecord,
+    ThesisStatusLiteral,
     ensure_utc_timestamp,
 )
 
@@ -460,3 +462,92 @@ class MacroFlowDB:
             plumbing_status=row[4],
             payload=payload,
         )
+
+    def upsert_macro_thesis(self, record: MacroThesisRecord) -> None:
+        """Idempotently upsert a macro trade thesis and its kill-switch config."""
+        self.conn.execute(
+            """
+            INSERT INTO macro_theses (
+                thesis_id, created_at, instrument, direction, sizing_params, kill_switches, status
+            )
+            VALUES (?, ?, ?, ?, CAST(? AS JSON), CAST(? AS JSON), ?)
+            ON CONFLICT (thesis_id)
+            DO UPDATE SET
+                created_at = EXCLUDED.created_at,
+                instrument = EXCLUDED.instrument,
+                direction = EXCLUDED.direction,
+                sizing_params = EXCLUDED.sizing_params,
+                kill_switches = EXCLUDED.kill_switches,
+                status = EXCLUDED.status
+            """,
+            [
+                record.thesis_id,
+                ensure_utc_timestamp(record.created_at),
+                record.instrument,
+                record.direction,
+                json.dumps(record.sizing_params, ensure_ascii=False, sort_keys=True, default=str),
+                json.dumps(record.kill_switches, ensure_ascii=False, sort_keys=True, default=str),
+                record.status,
+            ],
+        )
+
+    def query_macro_theses(
+        self,
+        status: ThesisStatusLiteral | None = "ACTIVE",
+    ) -> list[MacroThesisRecord]:
+        """Query macro_theses rows optionally filtered by status (None returns all)."""
+        if status is None:
+            rows = self.conn.execute(
+                """
+                SELECT thesis_id, created_at, instrument, direction,
+                       sizing_params, kill_switches, status
+                FROM macro_theses
+                ORDER BY created_at DESC, thesis_id ASC
+                """
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                """
+                SELECT thesis_id, created_at, instrument, direction,
+                       sizing_params, kill_switches, status
+                FROM macro_theses
+                WHERE status = ?
+                ORDER BY created_at DESC, thesis_id ASC
+                """,
+                [status],
+            ).fetchall()
+
+        results: list[MacroThesisRecord] = []
+        for thesis_id, created_at, instrument, direction, sizing_raw, ks_raw, st in rows:
+            sizing = json.loads(sizing_raw) if isinstance(sizing_raw, str) else (sizing_raw or {})
+            ks = json.loads(ks_raw) if isinstance(ks_raw, str) else (ks_raw or {})
+            results.append(
+                MacroThesisRecord(
+                    thesis_id=thesis_id,
+                    created_at=_to_utc(created_at),
+                    instrument=instrument,
+                    direction=direction,
+                    sizing_params=sizing,
+                    kill_switches=ks,
+                    status=st,
+                )
+            )
+        return results
+
+    def update_macro_thesis_status(
+        self,
+        thesis_id: str,
+        status: ThesisStatusLiteral,
+    ) -> bool:
+        """Update the status of an existing macro thesis. Returns True if a row matched."""
+        exists = self.conn.execute(
+            "SELECT 1 FROM macro_theses WHERE thesis_id = ?",
+            [thesis_id],
+        ).fetchone()
+        if exists is None:
+            return False
+        self.conn.execute(
+            "UPDATE macro_theses SET status = ? WHERE thesis_id = ?",
+            [status, thesis_id],
+        )
+        return True

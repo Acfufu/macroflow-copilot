@@ -64,12 +64,13 @@ def run_historical_backfill(
     years: int = 5,
     settings: Settings | None = None,
     *,
+    start_date: date | None = None,
     include_cftc: bool = True,
 ) -> dict[str, Any]:
-    """Backfill 4-5 years of official macro/market series into bi-temporal DuckDB."""
+    """Backfill official macro/market series into bi-temporal DuckDB."""
     cfg = settings or Settings()
     end_dt = date.today()
-    start_dt = end_dt - timedelta(days=int(years * 366))
+    start_dt = start_date if start_date is not None else end_dt - timedelta(days=int(years * 366))
     dts_start = end_dt - timedelta(days=365)
     btc_start = end_dt - timedelta(days=max(1200, int(min(years, 4) * 366)))
     cftc_start = end_dt - timedelta(days=int(3.5 * 366))
@@ -276,6 +277,12 @@ def run_historical_backfill(
                 "FRED:DGS10",
                 "FRED:DGS2",
                 "FRED:T10YIE",
+                "FRED:SOFR",
+                "FRED:IOER",
+                "FRED:IORB",
+                "FRED:BAMLH0A0HYM2",
+                "FRED:BAA10Y",
+                "OFR:FSI_FUNDING",
                 "NYFED:SRF_TAKEUP",
                 "NYFED:RDE",
             )
@@ -381,12 +388,22 @@ def run_weekly_bootstrap_calibration(
 def main() -> None:
     parser = argparse.ArgumentParser(description="MacroFlow Copilot Phase 2 Backfill & Bootstrap CLI")
     parser.add_argument("--years", type=int, default=5, help="Historical backfill years")
+    parser.add_argument(
+        "--start-date",
+        type=date.fromisoformat,
+        default=None,
+        help="Optional explicit ISO start date (e.g. 2018-04-03 for 8.5Y HMM backfill)",
+    )
     parser.add_argument("--skip-cftc", action="store_true", help="Skip CFTC SODA backfill")
     parser.add_argument("--calibrate", action="store_true", help="Run weekly Wild Bootstrap calibration")
     args = parser.parse_args()
 
     summary: dict[str, Any] = {}
-    summary["backfill"] = run_historical_backfill(years=args.years, include_cftc=not args.skip_cftc)
+    summary["backfill"] = run_historical_backfill(
+        years=args.years,
+        start_date=args.start_date,
+        include_cftc=not args.skip_cftc,
+    )
     if args.calibrate:
         cfg = Settings()
         with MacroFlowDB(cfg.db_path) as db:

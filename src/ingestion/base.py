@@ -163,6 +163,9 @@ def compute_release_timestamp(
     elif rule == ReleaseScheduleRule.ICE_HY_OAS_NEXT_BIZ_0800_ET:
         scheduled_date = add_us_business_days(obs_date, 1)
         clock_et = dtime(8, 0)
+    elif rule == ReleaseScheduleRule.MOODYS_CREDIT_NEXT_BIZ_1700_ET:
+        scheduled_date = add_us_business_days(obs_date, 1)
+        clock_et = dtime(17, 0)
     elif rule == ReleaseScheduleRule.NYFED_RATE_NEXT_BIZ_0800_ET:
         scheduled_date = add_us_business_days(obs_date, 1)
         clock_et = dtime(8, 0)

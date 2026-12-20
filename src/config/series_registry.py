@@ -47,6 +47,7 @@ class ReleaseScheduleRule(StrEnum):
     NYFED_ONRRP_1315_ET = "NYFED_ONRRP_1315_ET"
     FED_IORB_0900_ET = "FED_IORB_0900_ET"
     ICE_HY_OAS_NEXT_BIZ_0800_ET = "ICE_HY_OAS_NEXT_BIZ_0800_ET"
+    MOODYS_CREDIT_NEXT_BIZ_1700_ET = "MOODYS_CREDIT_NEXT_BIZ_1700_ET"
     NYFED_RATE_NEXT_BIZ_0800_ET = "NYFED_RATE_NEXT_BIZ_0800_ET"
     NYFED_EFFR_NEXT_BIZ_0900_ET = "NYFED_EFFR_NEXT_BIZ_0900_ET"
     NYFED_SRF_1545_ET = "NYFED_SRF_1545_ET"
@@ -172,6 +173,33 @@ FRED_SERIES_REGISTRY: dict[str, SeriesSpec] = {
         canonical_unit=CanonicalUnit.PERCENT,
         release_rule=ReleaseScheduleRule.FED_IORB_0900_ET,
     ),
+    "IOER": SeriesSpec(
+        series_id="FRED:IOER",
+        source="FRED",
+        raw_code="IOER",
+        description="Interest Rate on Excess Reserves (pre-2021-07-29 policy floor, %)",
+        raw_unit=RawUnit.PERCENT,
+        canonical_unit=CanonicalUnit.PERCENT,
+        release_rule=ReleaseScheduleRule.FED_IORB_0900_ET,
+    ),
+    "SOFR": SeriesSpec(
+        series_id="FRED:SOFR",
+        source="FRED",
+        raw_code="SOFR",
+        description="Secured Overnight Financing Rate (FRED mirror, T+1 biz 08:00 ET, %)",
+        raw_unit=RawUnit.PERCENT,
+        canonical_unit=CanonicalUnit.PERCENT,
+        release_rule=ReleaseScheduleRule.NYFED_RATE_NEXT_BIZ_0800_ET,
+    ),
+    "EFFR": SeriesSpec(
+        series_id="FRED:EFFR",
+        source="FRED",
+        raw_code="EFFR",
+        description="Effective Federal Funds Rate (FRED mirror, T+1 biz 09:00 ET, %)",
+        raw_unit=RawUnit.PERCENT,
+        canonical_unit=CanonicalUnit.PERCENT,
+        release_rule=ReleaseScheduleRule.NYFED_EFFR_NEXT_BIZ_0900_ET,
+    ),
     "DGS10": SeriesSpec(
         series_id="FRED:DGS10",
         source="FRED",
@@ -225,6 +253,15 @@ FRED_SERIES_REGISTRY: dict[str, SeriesSpec] = {
         raw_unit=RawUnit.PERCENT,
         canonical_unit=CanonicalUnit.PERCENT,
         release_rule=ReleaseScheduleRule.ICE_HY_OAS_NEXT_BIZ_0800_ET,
+    ),
+    "BAA10Y": SeriesSpec(
+        series_id="FRED:BAA10Y",
+        source="FRED",
+        raw_code="BAA10Y",
+        description="Moody's Seasoned Baa Corporate Bond Yield Relative to 10Y Treasury (%, T+1 biz 17:00 ET)",
+        raw_unit=RawUnit.PERCENT,
+        canonical_unit=CanonicalUnit.PERCENT,
+        release_rule=ReleaseScheduleRule.MOODYS_CREDIT_NEXT_BIZ_1700_ET,
     ),
 }
 

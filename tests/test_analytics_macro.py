@@ -21,6 +21,7 @@ from src.analytics.liquidity_plumbing import (
 )
 from src.analytics.positioning_flows import (
     CFTC_TFF_CONTRACTS,
+    _business_days_remaining_in_month,
     compute_aligned_log_return_stats,
     compute_risk_parity_leverage,
     compute_vol_control_leverage,
@@ -389,6 +390,15 @@ def test_cftc_crowding_and_month_end_rebalance(db: MacroFlowDB) -> None:
     assert sig_sell.direction == "SELL_EQUITY_BUY_BONDS"
     sig_buy = evaluate_month_end_rebalance(-0.03, 0.01, 1)
     assert sig_buy.direction == "BUY_EQUITY_SELL_BONDS"
+
+
+def test_month_end_business_days_excludes_us_federal_holidays() -> None:
+    # Nov 2026: Thanksgiving is Thu 2026-11-26.
+    # Remaining weekdays in [2026-11-23, 2026-12-01) = Mon23, Tue24, Wed25, [Thu26 holiday], Fri27, Mon30 -> 5 (not 6!)
+    assert _business_days_remaining_in_month(date(2026, 11, 23)) == 5
+    # Dec 2026: Christmas is Fri 2026-12-25.
+    # Remaining weekdays in [2026-12-21, 2027-01-01) = Mon21..Thu24 (4), [Fri25 holiday], Mon28..Thu31 (4) -> 8 (not 9!)
+    assert _business_days_remaining_in_month(date(2026, 12, 21)) == 8
 
 
 # ---------------------------------------------------------------------------
