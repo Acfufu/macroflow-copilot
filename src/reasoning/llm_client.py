@@ -12,13 +12,39 @@ from abc import ABC, abstractmethod
 from collections.abc import Callable
 from typing import Any, Generic, Literal, TypeVar
 
-from pydantic import BaseModel, Field, ValidationError
+import httpx
+from pydantic import BaseModel, Field, ValidationError, field_validator
 
 from src.config.settings import Settings
 
 T = TypeVar("T", bound=BaseModel)
 
-LLMProviderLiteral = Literal["mock", "gemini", "openai_compat"]
+LLMProviderLiteral = Literal["mock", "openai_compat", "anthropic_compat", "gemini"]
+
+_PROVIDER_ALIASES: dict[str, str] = {
+    "openai": "openai_compat",
+    "anthropic": "anthropic_compat",
+    "claude": "anthropic_compat",
+}
+_DEFAULT_ANTHROPIC_MESSAGES_URL = "https://api.anthropic.com/v1/messages"
+
+
+def normalize_provider_name(provider: str) -> str:
+    """Normalize provider aliases (openai/anthropic/claude) to canonical names."""
+    norm = provider.strip().lower()
+    return _PROVIDER_ALIASES.get(norm, norm)
+
+
+def resolve_anthropic_messages_url(base_url: str | None) -> str:
+    """Resolve an Anthropic-compatible ``/v1/messages`` endpoint from any base URL."""
+    if not base_url or not base_url.strip():
+        return _DEFAULT_ANTHROPIC_MESSAGES_URL
+    cleaned = base_url.strip().rstrip("/")
+    if cleaned.endswith("/v1/messages"):
+        return cleaned
+    if cleaned.endswith("/v1"):
+        return f"{cleaned}/messages"
+    return f"{cleaned}/v1/messages"
 
 
 class LLMClientError(RuntimeError):
@@ -30,14 +56,31 @@ class LLMSchemaValidationError(LLMClientError):
 
 
 class LLMConfig(BaseModel):
-    """Runtime configuration for pluggable LLM providers."""
+    """Runtime configuration for pluggable LLM providers (arbitrary custom model names)."""
 
     provider: LLMProviderLiteral = "mock"
-    model: str = "gemini-2.5-flash"
+    model: str = "gpt-4o-mini"
     api_key: str | None = None
     base_url: str | None = None
     temperature: float = Field(default=0.1, ge=0.0, le=1.0)
+    max_tokens: int = Field(default=4096, ge=256, le=65536)
+    anthropic_version: str = Field(default="2023-06-01", min_length=1)
     timeout_s: float = Field(default=60.0, gt=0.0)
+
+    @field_validator("provider", mode="before")
+    @classmethod
+    def _normalize_provider(cls, v: object) -> object:
+        if isinstance(v, str):
+            return normalize_provider_name(v)
+        return v
+
+    @field_validator("model")
+    @classmethod
+    def _non_empty_model(cls, v: str) -> str:
+        cleaned = v.strip()
+        if not cleaned:
+            raise ValueError("LLM model name must not be empty")
+        return cleaned
 
 
 class LLMUsage(BaseModel):
@@ -78,6 +121,37 @@ def _strip_json_code_fence(raw: str) -> str:
     match = re.match(r"^```(?:json)?\s*\n(.*?)\n```$", text, flags=re.DOTALL | re.IGNORECASE)
     if match:
         return match.group(1).strip()
+    fenced = re.search(r"```(?:json)?\s*\n(.*?)\n```", text, flags=re.DOTALL | re.IGNORECASE)
+    if fenced:
+        return fenced.group(1).strip()
+    return text
+
+
+def _extract_outermost_json_object(text: str) -> str:
+    start = text.find("{")
+    if start < 0:
+        return text
+    depth = 0
+    in_string = False
+    escape = False
+    for pos, ch in enumerate(text[start:], start=start):
+        if escape:
+            escape = False
+            continue
+        if ch == "\\" and in_string:
+            escape = True
+            continue
+        if ch == '"':
+            in_string = not in_string
+            continue
+        if in_string:
+            continue
+        if ch == "{":
+            depth += 1
+        elif ch == "}":
+            depth -= 1
+            if depth == 0:
+                return text[start : pos + 1]
     return text
 
 
@@ -87,6 +161,8 @@ def _validate_structured_json(raw_text: str, response_model: type[T]) -> T:
         raise LLMSchemaValidationError(
             f"Empty LLM response when expecting {response_model.__name__}"
         )
+    if not cleaned.startswith("{"):
+        cleaned = _extract_outermost_json_object(cleaned)
     try:
         return response_model.model_validate_json(cleaned)
     except ValidationError as exc:
@@ -187,7 +263,7 @@ class GeminiLLMClient(BaseLLMClient):
 
 
 class OpenAICompatibleLLMClient(BaseLLMClient):
-    """OpenAI / DeepSeek / OpenRouter / Ollama compatible structured JSON client."""
+    """OpenAI / DeepSeek / OpenRouter / vLLM / Ollama compatible structured JSON client."""
 
     def __init__(self, config: LLMConfig) -> None:
         if not config.api_key:
@@ -218,21 +294,33 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
             "Return ONLY a valid JSON object strictly matching this JSON Schema:\n"
             f"{schema_json}"
         )
+        messages = [
+            {"role": "system", "content": augmented_system},
+            {"role": "user", "content": user_prompt},
+        ]
         try:
             client = openai.OpenAI(
                 api_key=self.config.api_key,
                 base_url=self.config.base_url,
                 timeout=self.config.timeout_s,
             )
-            completion = client.chat.completions.create(
-                model=self.config.model,
-                temperature=self.config.temperature,
-                response_format={"type": "json_object"},
-                messages=[
-                    {"role": "system", "content": augmented_system},
-                    {"role": "user", "content": user_prompt},
-                ],
-            )
+            try:
+                completion = client.chat.completions.create(
+                    model=self.config.model,
+                    temperature=self.config.temperature,
+                    max_tokens=self.config.max_tokens,
+                    response_format={"type": "json_object"},
+                    messages=messages,
+                )
+            except Exception as rf_exc:
+                if "response_format" not in str(rf_exc).lower():
+                    raise
+                completion = client.chat.completions.create(
+                    model=self.config.model,
+                    temperature=self.config.temperature,
+                    max_tokens=self.config.max_tokens,
+                    messages=messages,
+                )
         except Exception as exc:
             raise LLMClientError(f"OpenAI-compatible API call failed: {exc}") from exc
 
@@ -246,6 +334,99 @@ class OpenAICompatibleLLMClient(BaseLLMClient):
             prompt_tokens=getattr(usage_obj, "prompt_tokens", None),
             completion_tokens=getattr(usage_obj, "completion_tokens", None),
             total_tokens=getattr(usage_obj, "total_tokens", None),
+        )
+        return LLMStructuredResponse(parsed=parsed, raw_text=raw_text, usage=usage)
+
+
+class AnthropicCompatibleLLMClient(BaseLLMClient):
+    """Anthropic ``/v1/messages`` compatible client supporting any custom model & base URL."""
+
+    def __init__(
+        self,
+        config: LLMConfig,
+        *,
+        http_client: httpx.Client | None = None,
+    ) -> None:
+        if not config.api_key:
+            raise LLMClientError(
+                "AnthropicCompatibleLLMClient requires ANTHROPIC_API_KEY (or LLM_API_KEY) to be set."
+            )
+        self.config = config
+        self._http_client = http_client
+
+    def generate_structured(
+        self,
+        *,
+        system_prompt: str,
+        user_prompt: str,
+        response_model: type[T],
+        task_name: str = "",
+    ) -> LLMStructuredResponse[T]:
+        del task_name
+        schema_json = json.dumps(response_model.model_json_schema(), ensure_ascii=False)
+        augmented_system = (
+            f"{system_prompt}\n\n"
+            "Return ONLY a valid JSON object strictly matching this JSON Schema:\n"
+            f"{schema_json}"
+        )
+        endpoint = resolve_anthropic_messages_url(self.config.base_url)
+        headers = {
+            "x-api-key": self.config.api_key or "",
+            "anthropic-version": self.config.anthropic_version,
+            "content-type": "application/json",
+        }
+        body = {
+            "model": self.config.model,
+            "max_tokens": self.config.max_tokens,
+            "temperature": self.config.temperature,
+            "system": augmented_system,
+            "messages": [{"role": "user", "content": user_prompt}],
+        }
+
+        try:
+            if self._http_client is not None:
+                resp = self._http_client.post(endpoint, headers=headers, json=body)
+            else:
+                with httpx.Client(timeout=self.config.timeout_s) as client:
+                    resp = client.post(endpoint, headers=headers, json=body)
+        except httpx.HTTPError as exc:
+            raise LLMClientError(f"Anthropic-compatible API request failed: {exc}") from exc
+
+        if resp.status_code < 200 or resp.status_code >= 300:
+            raise LLMClientError(
+                f"Anthropic-compatible API returned HTTP {resp.status_code}: {resp.text[:500]}"
+            )
+
+        try:
+            data = resp.json()
+        except ValueError as exc:
+            raise LLMClientError(
+                f"Anthropic-compatible API returned invalid JSON envelope: {exc}"
+            ) from exc
+
+        content_blocks = data.get("content") if isinstance(data, dict) else None
+        text_parts = [
+            str(block.get("text", ""))
+            for block in (content_blocks or [])
+            if isinstance(block, dict) and block.get("type") == "text"
+        ]
+        raw_text = "".join(text_parts)
+        parsed = _validate_structured_json(raw_text, response_model)
+
+        usage_obj = data.get("usage") if isinstance(data, dict) else None
+        in_tok = usage_obj.get("input_tokens") if isinstance(usage_obj, dict) else None
+        out_tok = usage_obj.get("output_tokens") if isinstance(usage_obj, dict) else None
+        total_tok = (
+            int(in_tok) + int(out_tok)
+            if isinstance(in_tok, int) and isinstance(out_tok, int)
+            else None
+        )
+        usage = LLMUsage(
+            provider="anthropic_compat",
+            model=self.config.model,
+            prompt_tokens=in_tok if isinstance(in_tok, int) else None,
+            completion_tokens=out_tok if isinstance(out_tok, int) else None,
+            total_tokens=total_tok,
         )
         return LLMStructuredResponse(parsed=parsed, raw_text=raw_text, usage=usage)
 
@@ -618,23 +799,29 @@ def create_llm_client(
         provider = cfg_settings.llm_provider
         api_key = cfg_settings.llm_api_key
         if api_key is None:
-            if provider == "gemini":
-                api_key = cfg_settings.gemini_api_key
-            elif provider == "openai_compat":
+            if provider == "openai_compat":
                 api_key = cfg_settings.openai_api_key
+            elif provider == "anthropic_compat":
+                api_key = cfg_settings.anthropic_api_key
+            elif provider == "gemini":
+                api_key = cfg_settings.gemini_api_key
         config = LLMConfig(
             provider=provider,
             model=cfg_settings.llm_model,
             api_key=api_key,
             base_url=cfg_settings.llm_base_url,
             temperature=cfg_settings.llm_temperature,
+            max_tokens=cfg_settings.llm_max_tokens,
+            anthropic_version=cfg_settings.anthropic_version,
             timeout_s=cfg_settings.llm_timeout_s,
         )
 
     if config.provider == "mock":
         return MockLLMClient(model=config.model if config.model else "mock-deterministic-v1")
-    if config.provider == "gemini":
-        return GeminiLLMClient(config)
     if config.provider == "openai_compat":
         return OpenAICompatibleLLMClient(config)
+    if config.provider == "anthropic_compat":
+        return AnthropicCompatibleLLMClient(config)
+    if config.provider == "gemini":
+        return GeminiLLMClient(config)
     raise LLMClientError(f"Unsupported LLM provider: {config.provider!r}")

@@ -949,7 +949,13 @@ def main(argv: Sequence[str] | None = None) -> int:
         description="Run the 3-node adversarial macro debate workflow over the latest persisted snapshot."
     )
     parser.add_argument("--db", type=Path, default=Path("data/macroflow.duckdb"))
-    parser.add_argument("--provider", choices=["mock", "gemini", "openai_compat"], default=None)
+    parser.add_argument(
+        "--provider",
+        choices=["mock", "openai", "openai_compat", "anthropic", "anthropic_compat", "gemini"],
+        default=None,
+    )
+    parser.add_argument("--model", type=str, default=None, help="Custom LLM model identifier.")
+    parser.add_argument("--base-url", type=str, default=None, help="Custom API base URL.")
     parser.add_argument("--output", type=Path, default=None)
     args = parser.parse_args(argv)
 
@@ -959,21 +965,29 @@ def main(argv: Sequence[str] | None = None) -> int:
         raise SystemExit(f"No persisted facts_snapshots found in {args.db}")
     facts = FactsPayload.model_validate(snap_rec.payload)
 
-    if args.provider is not None:
+    if args.provider is not None or args.model is not None or args.base_url is not None:
         from src.config.settings import Settings
-        from src.reasoning.llm_client import LLMConfig
+        from src.reasoning.llm_client import LLMConfig, normalize_provider_name
 
         s = Settings()
-        api_key = s.llm_api_key or (
-            s.gemini_api_key if args.provider == "gemini" else s.openai_api_key
-        )
+        provider = normalize_provider_name(args.provider) if args.provider else s.llm_provider
+        api_key = s.llm_api_key
+        if api_key is None:
+            if provider == "openai_compat":
+                api_key = s.openai_api_key
+            elif provider == "anthropic_compat":
+                api_key = s.anthropic_api_key
+            elif provider == "gemini":
+                api_key = s.gemini_api_key
         llm = create_llm_client(
             LLMConfig(
-                provider=args.provider,
-                model=s.llm_model,
+                provider=provider,  # type: ignore[arg-type]
+                model=args.model or s.llm_model,
                 api_key=api_key,
-                base_url=s.llm_base_url,
+                base_url=args.base_url or s.llm_base_url,
                 temperature=s.llm_temperature,
+                max_tokens=s.llm_max_tokens,
+                anthropic_version=s.anthropic_version,
                 timeout_s=s.llm_timeout_s,
             )
         )

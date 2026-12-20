@@ -23,15 +23,18 @@ class Settings(BaseSettings):
     cftc_app_token: str | None = Field(default=None, alias="CFTC_APP_TOKEN")
     databento_api_key: str | None = Field(default=None, alias="DATABENTO_API_KEY")
 
-    llm_provider: Literal["mock", "gemini", "openai_compat"] = Field(
+    llm_provider: Literal["mock", "openai_compat", "anthropic_compat", "gemini"] = Field(
         default="mock", alias="LLM_PROVIDER"
     )
-    llm_model: str = Field(default="gemini-2.5-flash", alias="LLM_MODEL")
+    llm_model: str = Field(default="gpt-4o-mini", alias="LLM_MODEL")
     gemini_api_key: str | None = Field(default=None, alias="GEMINI_API_KEY")
     openai_api_key: str | None = Field(default=None, alias="OPENAI_API_KEY")
+    anthropic_api_key: str | None = Field(default=None, alias="ANTHROPIC_API_KEY")
+    anthropic_version: str = Field(default="2023-06-01", alias="ANTHROPIC_VERSION")
     llm_api_key: str | None = Field(default=None, alias="LLM_API_KEY")
     llm_base_url: str | None = Field(default=None, alias="LLM_BASE_URL")
     llm_temperature: float = Field(default=0.1, ge=0.0, le=1.0, alias="LLM_TEMPERATURE")
+    llm_max_tokens: int = Field(default=4096, ge=256, le=65536, alias="LLM_MAX_TOKENS")
     llm_timeout_s: float = Field(default=60.0, gt=0.0, alias="LLM_TIMEOUT_SECONDS")
 
     db_path: Path = Field(default=Path("data/macroflow.duckdb"), alias="MACROFLOW_DB_PATH")
@@ -68,12 +71,26 @@ class Settings(BaseSettings):
     binance_vision_base_url: str = "https://data-api.binance.vision/api/v3/klines"
     coinbase_exchange_base_url: str = "https://api.exchange.coinbase.com"
 
+    @field_validator("llm_provider", mode="before")
+    @classmethod
+    def _normalize_llm_provider(cls, v: object) -> object:
+        if isinstance(v, str):
+            norm = v.strip().lower()
+            aliases = {
+                "openai": "openai_compat",
+                "anthropic": "anthropic_compat",
+                "claude": "anthropic_compat",
+            }
+            return aliases.get(norm, norm)
+        return v
+
     @field_validator(
         "fred_api_key",
         "cftc_app_token",
         "databento_api_key",
         "gemini_api_key",
         "openai_api_key",
+        "anthropic_api_key",
         "llm_api_key",
         "llm_base_url",
         mode="before",
