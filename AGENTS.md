@@ -118,3 +118,22 @@
 
 * **架构修正**：本项目不使用 IBKR，移除 `ib_async` / TWS 依赖，Phase 1 的行情适配器改为免券商多源结构（`MockFuturesProvider` + 预留 `CMESettlementProvider` / `DatabentoProvider` + `market_prices.py` 用 `yfinance` / `Stooq` 拉 `QQQ` / `GLD` / `SPY` / `TLT`、`Binance` / `Coinbase` 公开接口拉 `BTC` UTC 日线、复用 FRED `DGS10`）。
 * **Git 红线**：严禁擅自 `git push`、`git push --force` 或 `git reset --hard`；每次提交前必须跑通 `pytest` 且确保不提交 `.env`、`*.duckdb`、`*.parquet`。
+
+---
+
+## Context Isolation Protocol
+
+1. 每个独立对话仅允许实施一个 Phase。
+2. 每个 Phase 使用独立 Git 分支和 Worktree。
+3. 禁止未经批准跨阶段开发或提前实现未来功能。
+4. 新对话不依赖历史聊天记录恢复项目状态。
+5. 仓库源码、测试、有效规格及决策记录为事实依据。
+6. 按需读取相关模块，避免无关历史文档污染上下文。
+7. 发现跨阶段问题时登记至 KNOWN_ISSUES.md。
+8. 当前阶段结束必须运行新增测试与全量回归。
+9. 必须生成独立阶段验收报告。
+10. 必须更新 HANDOFF.md 并记录 Git Commit。
+11. 完成当前阶段后停止，等待人工 Checkpoint。
+12. 下一阶段必须在全新对话中启动。
+13. 禁止将未经验证的金融假设写成既定事实。
+14. 重大的架构与数学模型变更必须记录 ADR。
