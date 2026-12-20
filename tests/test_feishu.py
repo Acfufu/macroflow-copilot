@@ -421,6 +421,39 @@ def test_response_strict_acceptance_matrix(
     assert transport.requests[0].method == "POST"
 
 
+def test_redirect_not_followed_even_when_injected_client_follows() -> None:
+    requests: list[httpx.Request] = []
+
+    def responder(request: httpx.Request) -> httpx.Response:
+        requests.append(request)
+        if len(requests) == 1:
+            return httpx.Response(
+                302, headers={"Location": "https://evil.example/next"}
+            )
+        return httpx.Response(200, json={"code": 0, "msg": "success"})
+
+    client = httpx.Client(
+        transport=httpx.MockTransport(responder),
+        trust_env=False,
+        follow_redirects=True,
+    )
+    try:
+        result = send_feishu_notification(
+            project_facts_payload(make_payload()),
+            settings=make_settings(),
+            now=NOW,
+            client=client,
+        )
+    finally:
+        client.close()
+    assert result.status == "REJECTED"
+    assert result.reason_code == "http_error"
+    assert result.safe_provider_code == 302
+    assert len(requests) == 1
+    assert str(requests[0].url) == SYNTHETIC_HOOK
+    assert requests[0].method == "POST"
+
+
 def test_timeout_and_transport_errors_unknown_zero_retry_and_safe_logs(
     caplog: pytest.LogCaptureFixture,
 ) -> None:

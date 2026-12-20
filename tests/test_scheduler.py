@@ -311,6 +311,7 @@ def test_only_approved_live_task_sends_zero_network_elsewhere(tmp_path: Path) ->
             feishu_client=client,
         )
         assert res_hist.details["feishu_notification"]["status"] == "SKIPPED"
+        assert res_hist.details["feishu_notification"]["reason_code"] == "explicit_as_of"
         assert len(recorder.requests) == 0
 
         mock_boot = MagicMock(return_value={})
@@ -344,8 +345,11 @@ def test_unconfigured_or_unapproved_never_reads_previous_state(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch
 ) -> None:
     db_file = tmp_path / "noprev.duckdb"
+    calls: list[int] = []
+    real_list = MacroFlowDB.list_facts_snapshots
 
     def forbidden(self: MacroFlowDB, *, limit: int = 30) -> list[dict[str, Any]]:
+        calls.append(limit)
         raise AssertionError("previous-state read must not happen")
 
     monkeypatch.setattr(MacroFlowDB, "list_facts_snapshots", forbidden)
@@ -376,15 +380,25 @@ def test_unconfigured_or_unapproved_never_reads_previous_state(
         )
         assert res_morning.status == "OK"
         assert len(recorder.requests) == 0
+
+        res_hist = run_job_once(
+            "post_close_market_criticality",
+            db_path=db_file,
+            as_of_timestamp=datetime(2026, 12, 18, 22, 15, tzinfo=UTC),
+            settings=feishu_settings(tmp_path),
+            ingestor_overrides=post_close_overrides(),
+            feishu_client=client,
+        )
+        assert res_hist.details["feishu_notification"]["status"] == "SKIPPED"
+        assert res_hist.details["feishu_notification"]["reason_code"] == "explicit_as_of"
+        assert len(recorder.requests) == 0
     finally:
         client.close()
-
-    calls: list[int] = []
-    original = MacroFlowDB.list_facts_snapshots
+    assert calls == []
 
     def spy(self: MacroFlowDB, *, limit: int = 30) -> list[dict[str, Any]]:
         calls.append(limit)
-        return original(self, limit=limit)
+        return real_list(self, limit=limit)
 
     monkeypatch.setattr(MacroFlowDB, "list_facts_snapshots", spy)
     recorder2 = FeishuRecorder()
@@ -400,6 +414,7 @@ def test_unconfigured_or_unapproved_never_reads_previous_state(
     finally:
         client2.close()
     assert res_live.details["feishu_notification"]["status"] == "ACCEPTED"
+    assert res_live.details["feishu_notification"]["reason_code"] == "provider_accepted"
     assert calls == [30]
 
 
