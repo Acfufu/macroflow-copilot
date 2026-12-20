@@ -1,43 +1,26 @@
-# MacroFlow Copilot — 阶段研发交接单（HANDOFF）
+# MacroFlow Copilot · RFC-001 交接
 
-## 1. 当前阶段与状态
+## 2026-12-20 当前状态
 
-- **当前所处阶段**：`Phase 5（FastAPI 只读后端与无 K 线宏观指挥舱 UI，v2.0-mvp）` — Checkpoint 已通过，已合入 `main`
-- **工作分支 / 标签**：`main`（标签 `v2.0-mvp`）
-- **更新时间（UTC）**：`2026-12-20 02:10Z`
-- **人工 Checkpoint 状态**：`已通过`（桌面端 `1440×900` 与移动端 `390×844` 零 Console 报错、零 HTTP 失败、真实快照与全部黄金算例/防幻觉辩论简报通过、5 张业务表行数零变动、`mcp_audit_logs` `7 → 15`）
+- **等待第四次（终局）独立只读复审，未放行。** 三审结论为 FAIL，本轮只收敛 B01-C 发布协议。
+- 分支 `feat/rfc-001-efficiency-suite`，HEAD 为 `f13204d`，仅含 RFC 归档。实现保留在未暂存的工作树，单独检出 HEAD 无法复现。依用户要求没有功能提交、合并、标签或推送。
+- 执行期间工作区中的 `docs/specs/P06_FIX.md` 消失，本轮未改写或恢复该文件。实施依据为消失前已读取的批准内容、[原始复审](reviews/P06_REVIEW.md)与 [ADR](adr/ADR-P06-001.md)。
+- 先看[验收报告](reviews/P06_FIX_ACCEPTANCE.md)、[迁移 002](migrations/002_efficiency_suite.md)及[已知问题](../KNOWN_ISSUES.md)。禁止提前启动 RFC-002/003。
 
-## 2. 数据库 Schema 与 `db.py` 增量（v1.0.0，零 DDL 变更）
+## 实现与复验
 
-- `src/storage/schema.sql` 6 表一字未动：`raw_series`、`bsadf_critical_values`、`criticality_signals`、`facts_snapshots`、`macro_theses`、`mcp_audit_logs`。
-- **Phase 5 新增只读方法（`src/storage/db.py`）**：
-  - `list_facts_snapshots(*, limit: int = 30) -> list[dict[str, Any]]`（仅查元数据列，不拉取大字段 `payload`）
-  - `get_facts_snapshot_by_id(snapshot_id: str) -> FactsSnapshotRecord | None`
-- **既有增量**：Phase 3 `upsert_macro_thesis` / `query_macro_theses` / `update_macro_thesis_status`；Phase 4 只追加 `insert_mcp_audit_log` / 只读 `query_mcp_audit_logs`。
+- 核心六表及 `schema_mechanical_flows.sql` 保持原样。旧 `market_efficiency_metrics` 只作未验证存档。离线迁移新增批次、输入、结果、发布凭据和撤销五表。本轮未访问本地真实库。旧试验版同名异构表会触发 SCHEMA_MISMATCH，禁止直接覆盖。
+- `src/analytics/efficiency_suite/` 负责清洗、时段聚合、正交效率、双时间戳日志打标及离线同步。日历固定 exchange-calendars 4.13.4。没有首次取得证据时禁止回填。
+- MCP 保留 5 个资源与 7 个只读工具。`get_market_efficiency_regime` 按应到周期查询。BTC 指 Binance，BTC-USD 指 Coinbase。过期、零量、缺段或尚未预热时无当前分类。
+- `audit_trading_journal_by_efficiency` 需声明 currency 与 fees=NET，缺标的列还需 single_symbol=true。个人日志仅放本地白名单目录。
+- Tx 1 静默落数，Tx 2 同时提交凭据与 PUBLISHED。默认租期 1000 ms，按时提交后等待至 published_at。过期则追加撤销并报错。没有独立确认写入。
+- PIT 只读 PROD、PUBLISHED、有凭据、无撤销、满足可用时间和发布时间双截止的版本。历史列表和最新状态共享只读事务。REPORT_FAILED 表示发布成功但统计失败。
+- 遇到 PublicationQuarantineError 或提交窗口异常断电，立即停服隔离。进程内禁用不能替代持久撤销，恢复前参阅 KI-04。
+- Yahoo 日内超过 720 日的部分标注 coverage_clamped，截断段不生成失效版本。日志 BTCUSDT 与 BTC-USD 分场所过滤，裸 BTC 无场所进入未匹配组。账本 pnl_ccy 与行情 quote_ccy 独立。
+- 工具分发前分配 trace。审计可写时成功、降级和拒绝均单次记录。文件缺失、缺审计表或审计不可写时拒绝请求，不执行 DDL。
+- Ruff 通过，核心 SQL 无差异。全量离线 164 通过，1 项 live 未选，306 条依赖弃用警告。文件指纹见验收报告。本轮仅离线验证，未使用私人日志或重跑实网采集。
 
-## 3. Phase 5 核心模块契约（`v2.0-mvp`）
+## 既有接口
 
-### 3.1 FastAPI 严格只读后端（`src/api/`）
-- **启动入口**：`uv run python -m src.api.main` 或 `uv run uvicorn src.api.app:app --host 127.0.0.1 --port 8000`；`create_app(db_path=..., db=..., llm_client=..., cors_origins=...)`。
-- **Windows 并发与释锁（`deps.py`）**：进程级 `threading.RLock()` 串行保护短生命周期 `MacroFlowDB(db_path)`（统一连接配置，不混开 `read_only=True/False`），含 5 次 `duckdb.IOException` 指数退避重试与 `finally: db.close()` 即时释锁；内存有界 LRU 辩论缓存（16 条）。
-- **硬安全门控**：全部 POST 模型启用 `ConfigDict(extra="forbid")`；无 `PUT`/`PATCH`/`DELETE` 与交易路由；`risk/kill-switches` 硬锁 `mutate_status=False`；`debate/run` 服务端硬锁 `strict_block=True` 且默认 `provider="mock"`。
-- **13 个 `/api/v1/*` 只读端点**：
-  - 纯展示零库写（10）：`GET /health`、`GET /snapshot/latest`、`GET /snapshots`、`GET /snapshots/{snapshot_id}`、`GET /plumbing/net-liquidity`、`GET /rates-credit`、`GET /criticality`、`GET /criticality/{asset_key}/history`（禁在线 Wild Bootstrap / 实盘 GSADF）、`GET /debate/latest`、`POST /debate/run`。
-  - 经 `McpAuditLogger` 写 `mcp_audit_logs`（3）：`GET /risk/kill-switches`、`POST /simulate/deleveraging`（附 29 点 `rho_curve`）、`POST /simulate/position-size`。
-
-### 3.2 Next.js 15 无 K 线宏观指挥舱（`web/`）
-- **技术栈与启动**：Next.js `15.5.31`（默认 Webpack 构建）+ React 19 + TypeScript + Tailwind CSS 3.4 + 按需注册 ECharts `5.6`（`src/lib/echarts.ts` 仅注册 `Line`/`Bar`/`Scatter`/`Heatmap`，物理排除 K 线模块）。Windows 命令使用 `npm.cmd run dev` / `build` / `start` / `lint`（`127.0.0.1:3000`）。
-- **核心组件与防抖控频**：`EChartBox`（`'use client'` + `useEffect` + `ResizeObserver` + `dispose()`）；`TopStatusBar`（四灯 + 时效预警条，桌面端 `lg:sticky lg:top-0`、移动端自然滚动无遮挡）；`PlumbingPanel`（周三对齐净流动性 446 期 + SRF > $10B 压力警示）；`RatesCreditPanel`（曲线四象限 + 拍卖微观 + 合成 EUR/USD 基差）；`CriticalityPanel`（4+1 多尺度 LPPLS 热力图 + BSADF 对比 + 历史抽屉）；`RiskSimulatorWorkbench`（滑块拖动中基于 `rho_curve` 即时插值预览，松手/`300ms` 防抖/预设才发后端请求 + 波动率定仓）；`KillSwitchPanel`；`DebateBriefingPanel`（三栏 + Markdown + 拦截态隐藏 `judge_verdict`）。
-- **静态合规防线**：`tests/test_api.py` 以英文单词边界正则与禁用词列表扫描 `src/api/`、`web/src/` 与 `web/package.json`，确保零 K 线/零 TradingView/零 TA 指标。
-
-## 4. Phase 3–4 既有契约摘要
-
-- **`FactsPayload`（`schema_version="phase3_v1"`）**：`snapshot_id`、`as_of_timestamp`、`plumbing_status`、`regime`（`HMM_3STATE_GAUSSIAN` 6 维含 `FRED:BAA10Y`）、`cross_validation_tags`、`risk_controls`（`mutate_status=False`）、`liquidity_plumbing`、`rates_credit`、`fx_offshore`、`positioning_flows`、`criticality`、`data_freshness_warnings`、`metadata`。
-- **只读 MCP Server（`src/mcp_server/`，基于 `mcp==2.4.0`）**：5 只读 Resources（`macro://snapshot/latest`、`macro://plumbing/daily`、`macro://positioning/weekly`、`macro://criticality/daily`、`macro://risk/kill-switches`）+ 5 只读 Tools（`simulate_deleveraging_shock`、`calculate_position_size`、`run_cross_currency_basis`、`run_criticality_scan`、`query_point_in_time`），`stdio` 日志全定向 `stderr`。
-- **LLM 语义层（`src/reasoning/`）**：`llm_client.py`（`GeminiLLMClient`/`OpenAICompatibleLLMClient`/`MockLLMClient`）、`policy_scorer.py`（`difflib` + 五档评分）、`debate_workflow.py`（Bull → Bear → Judge + 确定性防幻觉硬门控）。
-
-## 5. 本地 DuckDB 覆盖与验收基线（`v2.0-mvp`）
-
-- **DuckDB（`data/macroflow.duckdb`）**：`raw_series` `83,422` 行、`bsadf_critical_values` `5`、`criticality_signals` `5`、`facts_snapshots` `2`（最新 `snap_20261219T235900Z_511e96cf`）、`macro_theses` `0`、`mcp_audit_logs` `15`。
-- **纯净代码树质量基线**：`ruff check src tests` 全绿；`src/storage/schema.sql` 零改动；`pytest -m "not live"` → **`88 passed, 1 deselected`**（Phase 1–4 共 78 条 + Phase 5 新增 10 条）；`web/` `tsc --noEmit`、`npm.cmd run lint`、`npm.cmd run build` 全绿（`First Load JS: 356 kB`）。
-- **里程碑状态**：`v2.0-mvp` 五阶段闭环完成；后续增强需先经人工规划评审。
+- FastAPI 通过 `uv run python -m src.api.main` 启动。前端在 `web/` 执行 `npm.cmd run dev`。
+- 风控检查锁定 `mutate_status=False`，辩论锁定 `strict_block=True`，默认 mock。系统不提供交易路由。

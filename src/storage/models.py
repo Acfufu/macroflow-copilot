@@ -3,10 +3,11 @@
 from __future__ import annotations
 
 import math
+import re
 from datetime import UTC, date, datetime
 from typing import Any, Literal
 
-from pydantic import BaseModel, Field, field_validator
+from pydantic import BaseModel, Field, field_validator, model_validator
 
 SourceLiteral = Literal["FRED", "NYFED", "TREASURY", "OFR", "FED", "CFTC", "MARKET"]
 TrackTypeLiteral = Literal["ASSET_PRICE", "MACRO_DEANCHOR_RATIO"]
@@ -151,3 +152,135 @@ class McpAuditLogRecord(BaseModel):
     @classmethod
     def _normalize_called_at(cls, v: datetime | None) -> datetime | None:
         return ensure_utc_timestamp(v) if v is not None else None
+
+
+# ---------------------------------------------------------------------------
+# RFC-001 Incremental Storage Models: Market Efficiency Metrics
+# ---------------------------------------------------------------------------
+
+EfficiencyTimeframeLiteral = Literal["1H", "4H", "1D"]
+EfficiencyRegimeLiteral = Literal[
+    "VACUUM_TREND",
+    "HEAVY_PUSH_EXHAUST",
+    "WALL_ABSORPTION",
+    "THIN_CHOP_FILTER",
+    "TRANSITION",
+]
+
+FORBIDDEN_INDEX_SYMBOLS: frozenset[str] = frozenset(
+    {"^SPX", "SPX", "^GSPC", "GSPC", "^NDX", "NDX", "^IXIC", "IXIC", "^DJI", "DJI"}
+)
+
+_CRYPTO_SYMBOL_ALIASES: dict[str, str] = {
+    "BTC": "BTC",
+    "BTCUSDT": "BTC",
+    "BTC-USD": "BTC",
+    "BTCUSD": "BTC",
+    "ETH": "ETH",
+    "ETHUSDT": "ETH",
+    "ETH-USD": "ETH",
+    "ETHUSD": "ETH",
+}
+
+_VALID_SYMBOL_RE = re.compile(r"^[A-Z][A-Z0-9.\-]{0,11}$")
+
+
+def validate_efficiency_symbol(symbol: str) -> str:
+    """Validate and canonicalize a symbol for efficiency metrics.
+
+    Strictly forbids index symbols such as ``^SPX`` / ``^GSPC`` because free
+    index feeds lack real index-level dollar volume (``C * V``), distorting
+    volume-price elasticity ``e_liq``. Use tradable ETFs ``SPY`` / ``QQQ``.
+    """
+    raw = symbol.strip().upper()
+    if not raw:
+        raise ValueError("symbol must not be empty")
+    if raw in FORBIDDEN_INDEX_SYMBOLS or raw.startswith("^"):
+        raise ValueError(
+            f"Index symbol {symbol!r} is forbidden for efficiency metrics because free "
+            "index feeds lack real index-level dollar volume (C * V), distorting e_liq. "
+            "Use tradable ETFs such as SPY or QQQ instead."
+        )
+    if raw in _CRYPTO_SYMBOL_ALIASES:
+        return _CRYPTO_SYMBOL_ALIASES[raw]
+    if not _VALID_SYMBOL_RE.match(raw):
+        raise ValueError(f"Invalid symbol format for efficiency metrics: {symbol!r}")
+    return raw
+
+
+class MarketEfficiencyMetricRecord(BaseModel, extra="forbid"):
+    """Bi-temporal record stored in DuckDB market_efficiency_metrics."""
+
+    symbol: str = Field(min_length=1)
+    timeframe: EfficiencyTimeframeLiteral
+    observation_ts: datetime
+    release_timestamp: datetime
+    close_ts: datetime | None = None
+    e_path: float
+    e_path_norm: float
+    e_liq: float
+    a_time: float
+    a_vol: float
+    regime: EfficiencyRegimeLiteral
+
+    @field_validator("symbol")
+    @classmethod
+    def _validate_symbol(cls, v: str) -> str:
+        return validate_efficiency_symbol(v)
+
+    @field_validator("timeframe", mode="before")
+    @classmethod
+    def _normalize_timeframe(cls, v: Any) -> Any:
+        if isinstance(v, str):
+            return v.strip().upper()
+        return v
+
+    @field_validator("observation_ts", "release_timestamp")
+    @classmethod
+    def _normalize_utc(cls, v: datetime) -> datetime:
+        return ensure_utc_timestamp(v)
+
+    @model_validator(mode="after")
+    def _check_invariants(self) -> MarketEfficiencyMetricRecord:
+        if (
+            self.close_ts is not None
+            and not self.observation_ts
+            < ensure_utc_timestamp(self.close_ts)
+            <= self.release_timestamp
+        ):
+            raise ValueError("INVALID_CLOSE")
+        if self.release_timestamp < self.observation_ts:
+            raise ValueError(
+                f"release_timestamp ({self.release_timestamp.isoformat()}) must be >= "
+                f"observation_ts ({self.observation_ts.isoformat()})"
+            )
+        for name in ("e_path", "e_path_norm", "e_liq", "a_time", "a_vol"):
+            val = getattr(self, name)
+            if not math.isfinite(val):
+                raise ValueError(f"{name} must be finite, got {val!r}")
+        if not (0.0 <= self.e_path <= 1.0):
+            raise ValueError(f"e_path must lie in [0.0, 1.0], got {self.e_path}")
+        if self.e_path_norm < 0.0:
+            raise ValueError(f"e_path_norm must be >= 0.0, got {self.e_path_norm}")
+        if not (0.0 <= self.e_liq <= 1.0):
+            raise ValueError(f"e_liq must lie in [0.0, 1.0], got {self.e_liq}")
+        if not (-1.0 <= self.a_time <= 1.0):
+            raise ValueError(f"a_time must lie in [-1.0, 1.0], got {self.a_time}")
+        if not (-1.0 <= self.a_vol <= 1.0):
+            raise ValueError(f"a_vol must lie in [-1.0, 1.0], got {self.a_vol}")
+        return self
+
+
+class EfficiencySeriesKey(BaseModel, extra="forbid", frozen=True):
+    symbol: str
+    timeframe: EfficiencyTimeframeLiteral
+    source: Literal["BINANCE", "COINBASE", "YAHOO"]
+    venue: str
+    instrument: str
+    quote_ccy: Literal["USD", "USDT"]
+    adjustment: str
+    grain: str
+    calendar_version: str
+    path_window: int = Field(ge=2)
+    baseline_window: int = Field(ge=2)
+    algorithm: Literal["P06.1"] = "P06.1"

@@ -5,7 +5,9 @@ from __future__ import annotations
 import json
 from collections.abc import Sequence
 from datetime import UTC, date, datetime
+from functools import wraps
 from pathlib import Path
+from threading import RLock
 from typing import Any
 
 import duckdb
@@ -14,15 +16,19 @@ from src.config.series_registry import assert_allowed_net_liquidity_series
 from src.storage.models import (
     BsadfCriticalValueRecord,
     CriticalitySignalRecord,
+    EfficiencySeriesKey,
     FactsSnapshotRecord,
     MacroThesisRecord,
+    MarketEfficiencyMetricRecord,
     McpAuditLogRecord,
     RawSeriesRecord,
     ThesisStatusLiteral,
     ensure_utc_timestamp,
+    validate_efficiency_symbol,
 )
 
 SCHEMA_SQL_PATH = Path(__file__).with_name("schema.sql")
+SCHEMA_MECHANICAL_FLOWS_SQL_PATH = Path(__file__).with_name("schema_mechanical_flows.sql")
 
 ALLOWED_TABLES: frozenset[str] = frozenset(
     {
@@ -32,6 +38,7 @@ ALLOWED_TABLES: frozenset[str] = frozenset(
         "facts_snapshots",
         "macro_theses",
         "mcp_audit_logs",
+        "market_efficiency_metrics",
     }
 )
 
@@ -42,12 +49,60 @@ def _to_utc(dt: datetime) -> datetime:
     return dt.astimezone(UTC)
 
 
+class PublicationQuarantineError(RuntimeError):
+    """Durable isolation could not be confirmed. Stop serving this store."""
+
+
+# All application readers share the writer's guard through post-COMMIT verification.
+publication_guard = RLock()
+_quarantined_files: dict[Path, str] = {}
+
+
+def _guarded_read(method):
+    @wraps(method)
+    def read(self, *args, **kwargs):
+        with publication_guard:
+            self.check_publication_quarantine()
+            return method(self, *args, **kwargs)
+
+    return read
+
+
+def _table_contract(conn: duckdb.DuckDBPyConnection, table: str) -> tuple[list, list]:
+    columns = conn.execute(
+        """
+        SELECT column_name,data_type,is_nullable FROM information_schema.columns
+        WHERE table_catalog=current_database() AND table_schema='main' AND table_name=?
+        ORDER BY ordinal_position""",
+        [table],
+    ).fetchall()
+    keys = conn.execute(
+        """
+        SELECT constraint_type,constraint_column_names,referenced_table,referenced_column_names
+        FROM duckdb_constraints() WHERE database_name=current_database() AND schema_name='main'
+        AND table_name=? AND constraint_type IN ('PRIMARY KEY','FOREIGN KEY')
+        ORDER BY constraint_type,constraint_column_names""",
+        [table],
+    ).fetchall()
+    return columns, keys
+
+
+def _visible_metric(payload: str, published_at: datetime) -> MarketEfficiencyMetricRecord:
+    record = MarketEfficiencyMetricRecord.model_validate_json(payload)
+    return record.model_copy(
+        update={"release_timestamp": max(record.release_timestamp, _to_utc(published_at))}
+    )
+
+
 class MacroFlowDB:
     """Bi-temporal DuckDB database wrapper."""
 
-    def __init__(self, db_path: str | Path = ":memory:") -> None:
+    def __init__(self, db_path: str | Path = ":memory:", *, existing_only: bool = False) -> None:
         self.db_path = str(db_path)
-        if self.db_path != ":memory:":
+        if existing_only:
+            if not Path(self.db_path).is_file() or Path(self.db_path).stat().st_size == 0:
+                raise FileNotFoundError("AUDIT_UNAVAILABLE")
+        elif self.db_path != ":memory:":
             Path(self.db_path).parent.mkdir(parents=True, exist_ok=True)
         self.conn = duckdb.connect(self.db_path)
 
@@ -61,9 +116,11 @@ class MacroFlowDB:
         self.close()
 
     def init_schema(self) -> None:
-        """Idempotently initialize all 6 core bi-temporal tables."""
+        """Idempotently initialize core 6 tables and incremental RFC-001 schema."""
         sql = SCHEMA_SQL_PATH.read_text(encoding="utf-8")
         self.conn.execute(sql)
+        mech_sql = SCHEMA_MECHANICAL_FLOWS_SQL_PATH.read_text(encoding="utf-8")
+        self.conn.execute(mech_sql)
 
     def list_tables(self) -> list[str]:
         rows = self.conn.execute(
@@ -676,3 +733,161 @@ class MacroFlowDB:
                 )
             )
         return results
+
+    def quarantine_publications(self, run_id: str) -> None:
+        """Fail closed within this process if the append-only veto cannot be persisted."""
+        with publication_guard:
+            if self.db_path == ":memory:":
+                self._blocked_run = run_id
+            else:
+                _quarantined_files[Path(self.db_path).resolve()] = run_id
+
+    def check_publication_quarantine(self) -> None:
+        with publication_guard:
+            run_id = (
+                getattr(self, "_blocked_run", None)
+                if self.db_path == ":memory:"
+                else _quarantined_files.get(Path(self.db_path).resolve())
+            )
+            if run_id is not None:
+                raise PublicationQuarantineError(f"PUBLICATION_QUARANTINE_REQUIRED {run_id}")
+
+    def migrate_efficiency(self) -> None:
+        sql = Path(__file__).with_name("schema_efficiency_versions.sql").read_text(encoding="utf8")
+        # Compile the single canonical DDL in isolation before touching the target.
+        with duckdb.connect(":memory:") as reference:
+            reference.execute(sql)
+            expected = {
+                t: _table_contract(reference, t)
+                for (t,) in reference.execute("SHOW TABLES").fetchall()
+            }
+        self.conn.execute("BEGIN")
+        try:
+            existing = set(self.list_tables())
+            for table in existing & expected.keys():
+                if _table_contract(self.conn, table) != expected[table]:
+                    raise ValueError(f"SCHEMA_MISMATCH {table}")
+            self.conn.execute(sql)
+            for table, contract in expected.items():
+                if _table_contract(self.conn, table) != contract:
+                    raise ValueError(f"SCHEMA_MISMATCH {table}")
+            self.conn.execute("COMMIT")
+        except Exception:
+            self.conn.execute("ROLLBACK")
+            raise
+
+    @_guarded_read
+    def efficiency_slice(
+        self,
+        key: EfficiencySeriesKey,
+        cutoff: datetime,
+        limit: int | None,
+        *,
+        start: datetime | None = None,
+        end: datetime | None = None,
+    ) -> tuple[list[MarketEfficiencyMetricRecord], int]:
+        cutoff = ensure_utc_timestamp(cutoff)
+        if limit is not None and limit < 1:
+            raise ValueError("invalid limit")
+        if not self.has_efficiency_versions():
+            return [], 0
+        rows = self.conn.execute(
+            """
+            WITH visible AS (
+                SELECT v.*,p.published_at FROM efficiency_results v JOIN efficiency_runs r USING(run_id)
+                INNER JOIN efficiency_run_publications p USING(run_id)
+                WHERE r.series_key=? AND r.status='PUBLISHED' AND NOT EXISTS (
+                    SELECT 1 FROM efficiency_run_revocations x WHERE x.run_id=p.run_id
+                ) AND r.environment='PROD'
+                  AND v.available_at<=? AND p.published_at<=? AND v.observation_ts>=coalesce(?,v.observation_ts)
+                  AND v.observation_ts<coalesce(?,'infinity'::TIMESTAMPTZ)
+                QUALIFY row_number() OVER(PARTITION BY observation_ts ORDER BY greatest(available_at,published_at) DESC, revision DESC)=1
+            ) SELECT payload,count(*) OVER(),published_at FROM visible WHERE quality='OK'
+              ORDER BY observation_ts DESC LIMIT ?
+        """,
+            [
+                key.model_dump_json(),
+                cutoff,
+                cutoff,
+                ensure_utc_timestamp(start) if start else None,
+                ensure_utc_timestamp(end) if end else None,
+                limit,
+            ],
+        ).fetchall()
+        total = rows[0][1] if rows else 0
+        return [_visible_metric(row[0], row[2]) for row in reversed(rows)], total
+
+    def has_efficiency_versions(self) -> bool:
+        return {
+            "efficiency_runs",
+            "efficiency_inputs",
+            "efficiency_results",
+            "efficiency_run_publications",
+            "efficiency_run_revocations",
+        } <= set(self.list_tables())
+
+    @_guarded_read
+    def efficiency_at_entries(
+        self, key: EfficiencySeriesKey, pairs: Sequence[tuple[datetime, datetime]]
+    ) -> dict[datetime, tuple[MarketEfficiencyMetricRecord | None, str]]:
+        if not pairs or not self.has_efficiency_versions():
+            return {}
+        obs, entries = zip(*pairs, strict=True)
+        rows = self.conn.execute(
+            """
+            WITH needed AS (SELECT DISTINCT unnest(?::TIMESTAMPTZ[]) AS obs,unnest(?::TIMESTAMPTZ[]) AS cutoff)
+            SELECT cutoff,v.payload,v.quality,p.published_at FROM needed JOIN efficiency_results v ON v.observation_ts=obs AND v.available_at<=cutoff
+            JOIN efficiency_runs r USING(run_id)
+            INNER JOIN efficiency_run_publications p USING(run_id)
+            WHERE p.published_at<=cutoff AND r.series_key=? AND r.environment='PROD' AND r.status='PUBLISHED' AND NOT EXISTS (
+                    SELECT 1 FROM efficiency_run_revocations x WHERE x.run_id=p.run_id
+                )
+            QUALIFY row_number() OVER(PARTITION BY cutoff ORDER BY greatest(available_at,published_at) DESC,revision DESC)=1
+        """,
+            [
+                list(map(ensure_utc_timestamp, obs)),
+                list(map(ensure_utc_timestamp, entries)),
+                key.model_dump_json(),
+            ],
+        ).fetchall()
+        return {
+            _to_utc(t): (
+                _visible_metric(raw, published_at) if raw and quality == "OK" else None,
+                quality,
+            )
+            for t, raw, quality, published_at in rows
+        }
+
+    def query_market_efficiency_pit(
+        self,
+        symbol: str,
+        timeframe: str,
+        *,
+        as_of_timestamp: datetime,
+        start_ts: datetime | None = None,
+        end_ts: datetime | None = None,
+        limit: int | None = None,
+        key: EfficiencySeriesKey | None = None,
+    ) -> list[MarketEfficiencyMetricRecord]:
+        from src.analytics.efficiency_suite.schemas import series_key
+
+        selected = key or series_key(symbol, timeframe)
+        if selected.symbol != validate_efficiency_symbol(symbol) or selected.timeframe != timeframe:
+            raise ValueError("KEY_MISMATCH")
+        return self.efficiency_slice(selected, as_of_timestamp, limit, start=start_ts, end=end_ts)[
+            0
+        ]
+
+    def query_latest_market_efficiency(
+        self, symbol: str, timeframe: str, *, as_of_timestamp: datetime
+    ) -> MarketEfficiencyMetricRecord | None:
+        from src.analytics.efficiency_suite.market_data import due
+
+        rows = self.query_market_efficiency_pit(
+            symbol, timeframe, as_of_timestamp=as_of_timestamp, limit=1
+        )
+        return (
+            rows[-1]
+            if rows and rows[-1].observation_ts == due(symbol, timeframe, as_of_timestamp)
+            else None
+        )

@@ -13,10 +13,15 @@ import io
 import math
 from collections.abc import Callable
 from datetime import UTC, date, datetime, timedelta
+from zoneinfo import ZoneInfo
 
 import httpx
 import pandas as pd
 
+from src.analytics.efficiency_suite.schemas import (
+    EfficiencyTimeframeLiteral,
+    OhlcvBar,
+)
 from src.config.series_registry import CanonicalUnit, RawUnit, ReleaseScheduleRule
 from src.config.settings import Settings
 from src.ingestion.base import (
@@ -30,6 +35,14 @@ from src.storage.models import RawSeriesRecord, parse_optional_float
 YFinanceFetcher = Callable[[str, date, date], pd.DataFrame]
 
 SUPPORTED_EQUITY_TICKERS: frozenset[str] = frozenset({"QQQ", "GLD", "SPY", "TLT"})
+
+US_EASTERN = ZoneInfo("America/New_York")
+_YAHOO_INTRADAY_MAX_LOOKBACK_DAYS = 720
+_BINANCE_INTERVAL_MAP: dict[str, tuple[str, int]] = {
+    "1H": ("1h", 3_600_000),
+    "4H": ("4h", 14_400_000),
+    "1D": ("1d", 86_400_000),
+}
 
 
 def resolve_us10y_series_id() -> str:
@@ -53,7 +66,9 @@ def _default_yfinance_fetcher(ticker: str, start_date: date, end_date: date) -> 
 
 def _validate_positive_close(close: float | None, symbol: str, obs_dt: date) -> float:
     if close is None or math.isnan(close) or close <= 0.0:
-        raise IngestionError(f"Invalid non-positive/NaN close price for {symbol} on {obs_dt}: {close!r}")
+        raise IngestionError(
+            f"Invalid non-positive/NaN close price for {symbol} on {obs_dt}: {close!r}"
+        )
     return float(close)
 
 
@@ -125,13 +140,19 @@ class MarketPricesAdapter(BaseIngestor):
             )
         return sorted(records, key=lambda r: r.observation_date)
 
-    def _fetch_stooq_csv(self, ticker: str, start_date: date, end_date: date) -> list[RawSeriesRecord]:
+    def _fetch_stooq_csv(
+        self, ticker: str, start_date: date, end_date: date
+    ) -> list[RawSeriesRecord]:
         csv_text = self.get_text(
             self.settings.stooq_csv_url,
             params={"s": f"{ticker.lower()}.us", "i": "d"},
         )
         reader = csv.DictReader(io.StringIO(csv_text))
-        if reader.fieldnames is None or "Date" not in reader.fieldnames or "Close" not in reader.fieldnames:
+        if (
+            reader.fieldnames is None
+            or "Date" not in reader.fieldnames
+            or "Close" not in reader.fieldnames
+        ):
             raise SchemaDriftError(
                 f"Stooq CSV for {ticker} missing Date/Close headers (found {reader.fieldnames})"
             )
@@ -167,7 +188,9 @@ class MarketPricesAdapter(BaseIngestor):
                 )
             )
         if not records:
-            raise IngestionError(f"Stooq returned no rows for {ticker} in [{start_date}, {end_date}]")
+            raise IngestionError(
+                f"Stooq returned no rows for {ticker} in [{start_date}, {end_date}]"
+            )
         return sorted(records, key=lambda r: r.observation_date)
 
     def _fetch_yahoo_chart_json(
@@ -179,7 +202,9 @@ class MarketPricesAdapter(BaseIngestor):
         """
         period1 = int(datetime.combine(start_date, datetime.min.time(), tzinfo=UTC).timestamp())
         period2 = int(
-            datetime.combine(end_date + timedelta(days=1), datetime.min.time(), tzinfo=UTC).timestamp()
+            datetime.combine(
+                end_date + timedelta(days=1), datetime.min.time(), tzinfo=UTC
+            ).timestamp()
         )
         url = f"https://query1.finance.yahoo.com/v8/finance/chart/{ticker}"
         payload = self.get_json(
@@ -250,9 +275,7 @@ class MarketPricesAdapter(BaseIngestor):
         """
         sym = ticker.strip().upper()
         if sym == "US10Y":
-            raise ValueError(
-                f"US10Y must reuse {resolve_us10y_series_id()} via FredAlfredIngestor"
-            )
+            raise ValueError(f"US10Y must reuse {resolve_us10y_series_id()} via FredAlfredIngestor")
         if sym not in SUPPORTED_EQUITY_TICKERS:
             raise ValueError(
                 f"Unsupported equity ticker {sym!r}; expected one of {sorted(SUPPORTED_EQUITY_TICKERS)}"
@@ -272,9 +295,13 @@ class MarketPricesAdapter(BaseIngestor):
         end_date: date,
         now_utc: datetime,
     ) -> list[RawSeriesRecord]:
-        start_ms = int(datetime.combine(start_date, datetime.min.time(), tzinfo=UTC).timestamp() * 1000)
+        start_ms = int(
+            datetime.combine(start_date, datetime.min.time(), tzinfo=UTC).timestamp() * 1000
+        )
         end_ms = int(
-            datetime.combine(end_date + timedelta(days=1), datetime.min.time(), tzinfo=UTC).timestamp()
+            datetime.combine(
+                end_date + timedelta(days=1), datetime.min.time(), tzinfo=UTC
+            ).timestamp()
             * 1000
             - 1
         )
@@ -401,3 +428,23 @@ class MarketPricesAdapter(BaseIngestor):
             return self._fetch_btc_binance_vision(start_date, end_date, cutoff_utc)
         except (IngestionError, RuntimeError, ValueError):
             return self._fetch_btc_coinbase(start_date, end_date, cutoff_utc)
+
+    # ------------------------------------------------------------------
+    # RFC-001 Multi-Timeframe OHLCV Ingestion (Backend Efficiency Only)
+    # ------------------------------------------------------------------
+
+    def fetch_ohlcv_bars(
+        self,
+        symbol: str,
+        timeframe: EfficiencyTimeframeLiteral,
+        start_ts: datetime,
+        end_ts: datetime,
+        *,
+        now_utc: datetime | None = None,
+    ) -> list[OhlcvBar]:
+        from src.analytics.efficiency_suite.market_data import fetch_bars
+
+        return fetch_bars(self, symbol, timeframe, start_ts, end_ts, now_utc)
+
+    fetch_crypto_ohlcv = fetch_ohlcv_bars
+    fetch_equity_ohlcv = fetch_ohlcv_bars

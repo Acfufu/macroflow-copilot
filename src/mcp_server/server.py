@@ -47,14 +47,16 @@ import json  # noqa: E402
 import math  # noqa: E402
 import re  # noqa: E402
 import time  # noqa: E402
-from collections.abc import Iterator  # noqa: E402
+from collections.abc import Iterator, Sequence  # noqa: E402
 from contextlib import contextmanager  # noqa: E402
 from datetime import UTC, date, datetime  # noqa: E402
+from functools import wraps  # noqa: E402
 from pathlib import Path  # noqa: E402
 from typing import Any  # noqa: E402
 
 import duckdb  # noqa: E402
 from mcp.server.mcpserver import MCPServer  # noqa: E402
+from mcp.server.mcpserver.exceptions import ToolError  # noqa: E402
 from mcp.types import ToolAnnotations  # noqa: E402
 
 from src.analytics.bubble_criticality import (  # noqa: E402
@@ -77,7 +79,19 @@ from src.analytics.risk_engine import (  # noqa: E402
     evaluate_cross_validation_action,
 )
 from src.config.settings import Settings  # noqa: E402
-from src.mcp_server.audit_logger import McpAuditLogger, McpResponseEnvelope  # noqa: E402
+from src.mcp_server.audit_logger import (  # noqa: E402
+    AuditScope,
+    McpAuditLogger,
+    McpResponseEnvelope,
+    current_scope,
+    generate_trace_id,
+)
+from src.mcp_server.tools_efficiency import (  # noqa: E402
+    default_allowed_csv_roots,
+    execute_audit_trading_journal_by_efficiency,
+    execute_get_market_efficiency_regime,
+    register_efficiency_tools,
+)
 from src.storage.db import MacroFlowDB  # noqa: E402
 from src.storage.models import ThesisDirectionLiteral, ensure_utc_timestamp  # noqa: E402
 
@@ -102,6 +116,8 @@ TOOL_NAMES: tuple[str, ...] = (
     "run_cross_currency_basis",
     "run_criticality_scan",
     "query_point_in_time",
+    "get_market_efficiency_regime",
+    "audit_trading_journal_by_efficiency",
 )
 
 _PURE_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -137,7 +153,9 @@ def parse_as_of_date_or_timestamp(value: str) -> datetime:
         raise ValueError("as_of_date must not be empty")
     if _PURE_DATE_RE.match(raw):
         parsed_date = date.fromisoformat(raw)
-        return datetime(parsed_date.year, parsed_date.month, parsed_date.day, 23, 59, 59, tzinfo=UTC)
+        return datetime(
+            parsed_date.year, parsed_date.month, parsed_date.day, 23, 59, 59, tzinfo=UTC
+        )
     iso_candidate = raw[:-1] + "+00:00" if raw.endswith(("Z", "z")) else raw
     try:
         parsed_dt = datetime.fromisoformat(iso_candidate)
@@ -175,6 +193,68 @@ def _envelope_to_json(envelope: McpResponseEnvelope) -> str:
     return json.dumps(envelope.model_dump(mode="json"), ensure_ascii=False, indent=2)
 
 
+def _audited(method):
+    @wraps(method)
+    def direct(self, *args, **kwargs):
+        if current_scope.get():
+            return method(self, *args, **kwargs)
+        scope = AuditScope(generate_trace_id())
+        token = current_scope.set(scope)
+        try:
+            return method(self, *args, **kwargs)
+        except Exception:
+            self._record_rejection(method.__name__, scope)
+            raise
+        finally:
+            current_scope.reset(token)
+
+    return direct
+
+
+class _AuditedServer(MCPServer):
+    service: MacroFlowReadOnlyService
+
+    async def call_tool(self, name: str, arguments: dict[str, Any], context: Any = None) -> Any:
+        scope = AuditScope(generate_trace_id())
+        token = current_scope.set(scope)
+        try:
+            fields = {
+                "get_market_efficiency_regime": {
+                    "symbol",
+                    "timeframe",
+                    "as_of_date",
+                    "lookback_bars",
+                },
+                "audit_trading_journal_by_efficiency": {
+                    "symbol",
+                    "timeframe",
+                    "csv_path",
+                    "currency",
+                    "fees",
+                    "single_symbol",
+                },
+            }
+            if name in fields and (
+                arguments.keys() - fields[name]
+                or type(arguments.get("lookback_bars", 1)) is not int
+                or type(arguments.get("single_symbol", False)) is not bool
+            ):
+                raise ValueError("INVALID_ARGUMENTS")
+            result = await super().call_tool(name, arguments, context)
+            if not scope.written:
+                raise RuntimeError("AUDIT_UNAVAILABLE")
+            return result
+        except Exception:
+            try:
+                self.service._record_rejection(name, scope)
+            except Exception:
+                raise ToolError(f"AUDIT_UNAVAILABLE {scope.trace}") from None
+            code = "REQUEST_REJECTED" if scope.written else "AUDIT_UNAVAILABLE"
+            raise ToolError(f"{code} {scope.trace}") from None
+        finally:
+            current_scope.reset(token)
+
+
 class MacroFlowReadOnlyService:
     """Strictly read-only query and simulation service backing the MCP server."""
 
@@ -186,6 +266,7 @@ class MacroFlowReadOnlyService:
         audit_logger: McpAuditLogger | None = None,
         lock_retry_attempts: int = 5,
         lock_retry_base_s: float = 0.05,
+        allowed_csv_roots: Sequence[Path] | None = None,
     ) -> None:
         settings = Settings()
         self.db_path = Path(db_path) if db_path is not None else settings.db_path
@@ -193,11 +274,40 @@ class MacroFlowReadOnlyService:
         self.audit_logger = audit_logger or McpAuditLogger()
         self._lock_retry_attempts = lock_retry_attempts
         self._lock_retry_base_s = lock_retry_base_s
+        self.allowed_csv_roots: tuple[Path, ...] = (
+            tuple(Path(p) for p in allowed_csv_roots)
+            if allowed_csv_roots is not None
+            else default_allowed_csv_roots()
+        )
+
+    def _record_rejection(self, name: str, scope: AuditScope) -> None:
+        if scope.attempted:
+            return
+        endpoints = {
+            "get_market_efficiency_regime",
+            "audit_trading_journal_by_efficiency",
+            "simulate_deleveraging_shock",
+            "calculate_position_size",
+            "run_cross_currency_basis",
+            "run_criticality_scan",
+            "query_point_in_time",
+        }
+        with self._open_request_db() as db:
+            self.audit_logger.record_and_wrap(
+                db,
+                endpoint_type="TOOL",
+                endpoint_name=name if name in endpoints else "unknown_tool",
+                request_args={"status": "ERROR", "error_code": "REQUEST_REJECTED"},
+                data={"error": "REQUEST_REJECTED"},
+                as_of_timestamp=datetime.now(UTC),
+            )
 
     @contextmanager
     def _open_request_db(self) -> Iterator[MacroFlowDB]:
         """Provide one short-lived DuckDB connection shared by read + audit log write."""
         if self._injected_db is not None:
+            if "mcp_audit_logs" not in self._injected_db.list_tables():
+                raise RuntimeError("AUDIT_UNAVAILABLE")
             yield self._injected_db
             return
 
@@ -205,7 +315,7 @@ class MacroFlowReadOnlyService:
         last_exc: Exception | None = None
         for attempt in range(self._lock_retry_attempts):
             try:
-                db = MacroFlowDB(self.db_path)
+                db = MacroFlowDB(self.db_path, existing_only=True)
                 break
             except duckdb.IOException as exc:
                 last_exc = exc
@@ -216,7 +326,7 @@ class MacroFlowReadOnlyService:
             raise RuntimeError(f"Failed to open DuckDB at {self.db_path}: {last_exc}")
         try:
             if "mcp_audit_logs" not in db.list_tables():
-                db.init_schema()
+                raise RuntimeError("AUDIT_UNAVAILABLE")
             yield db
         finally:
             db.close()
@@ -484,7 +594,9 @@ class MacroFlowReadOnlyService:
             pf = payload.positioning_flows if payload is not None else None
             used_fallback = False
 
-            eq_v = equity_vol if equity_vol is not None else (pf.spy_realized_vol_60d if pf else None)
+            eq_v = (
+                equity_vol if equity_vol is not None else (pf.spy_realized_vol_60d if pf else None)
+            )
             if eq_v is None or eq_v <= 0.0:
                 eq_v = _FALLBACK_EQ_VOL
                 used_fallback = True
@@ -520,7 +632,9 @@ class MacroFlowReadOnlyService:
             vc_before = compute_vol_control_leverage(eq_v, target_vol=target_vol)
             vc_after = compute_vol_control_leverage(eq_v * vol_multiplier, target_vol=target_vol)
 
-            rp_supply_bn = round(rp_pool_bn * max(0.0, before.gross_leverage - after.gross_leverage), 4)
+            rp_supply_bn = round(
+                rp_pool_bn * max(0.0, before.gross_leverage - after.gross_leverage), 4
+            )
             vc_supply_bn = round(vc_pool_bn * max(0.0, vc_before - vc_after), 4)
             total_supply_bn = round(rp_supply_bn + vc_supply_bn, 4)
 
@@ -683,11 +797,17 @@ class MacroFlowReadOnlyService:
             if is_deanchor:
                 details = evaluate_macro_deanchor_track(db, as_of_utc, persist=False)
                 detail = next(
-                    (d for d in details if d.series_id == canonical_series_id or d.asset_key == asset_key),
+                    (
+                        d
+                        for d in details
+                        if d.series_id == canonical_series_id or d.asset_key == asset_key
+                    ),
                     details[0] if details else None,
                 )
                 if detail is None:
-                    raise RuntimeError(f"No macro deanchor detail produced for {canonical_series_id}")
+                    raise RuntimeError(
+                        f"No macro deanchor detail produced for {canonical_series_id}"
+                    )
             else:
                 detail = evaluate_asset_criticality_daily(db, asset_key, as_of_utc, persist=False)
 
@@ -709,10 +829,10 @@ class MacroFlowReadOnlyService:
                         else True
                     )
                     deanchor_det = payload.criticality.macro_deanchor.get("QQQ_VS_REAL10Y")
-                    deanchor_explosive = (
-                        deanchor_det is not None
-                        and deanchor_det.bsadf_regime in {"EXPLOSIVE_95", "EXPLOSIVE_99"}
-                    )
+                    deanchor_explosive = deanchor_det is not None and deanchor_det.bsadf_regime in {
+                        "EXPLOSIVE_95",
+                        "EXPLOSIVE_99",
+                    }
                 else:
                     plumbing_status = "AMBER"
                     pos_corr_crowded = False
@@ -835,16 +955,59 @@ class MacroFlowReadOnlyService:
                 data_freshness_warnings=warnings_out,
             )
 
+    @_audited
+    def get_market_efficiency_regime(
+        self,
+        symbol: str,
+        timeframe: str = "4H",
+        as_of_date: str | None = None,
+        lookback_bars: int = 20,
+    ) -> McpResponseEnvelope:
+        as_of_utc = parse_as_of_date_or_timestamp(as_of_date) if as_of_date is not None else None
+        return execute_get_market_efficiency_regime(
+            self,
+            symbol=symbol,
+            timeframe=timeframe,
+            as_of_date=as_of_date,
+            as_of_utc=as_of_utc,
+            lookback_bars=lookback_bars,
+        )
+
+    @_audited
+    def audit_trading_journal_by_efficiency(
+        self,
+        csv_path: str,
+        symbol: str,
+        timeframe: str = "4H",
+        currency: str | None = None,
+        fees: str | None = None,
+        single_symbol: bool = False,
+    ) -> McpResponseEnvelope:
+        return execute_audit_trading_journal_by_efficiency(
+            self,
+            csv_path=csv_path,
+            currency=currency,
+            fees=fees,
+            single_symbol=single_symbol,
+            symbol=symbol,
+            timeframe=timeframe,
+        )
+
 
 def create_mcp_server(
     db_path: str | Path | None = None,
     *,
     db: MacroFlowDB | None = None,
     name: str = "macroflow-copilot",
+    allowed_csv_roots: Sequence[Path] | None = None,
 ) -> tuple[MCPServer, MacroFlowReadOnlyService]:
-    """Build the strictly read-only MCPServer with exact 5 Resources and 5 Tools."""
-    service = MacroFlowReadOnlyService(db_path=db_path, db=db)
-    mcp = MCPServer(
+    """Build the strictly read-only MCPServer with exact 5 Resources and 7 Tools."""
+    service = MacroFlowReadOnlyService(
+        db_path=db_path,
+        db=db,
+        allowed_csv_roots=allowed_csv_roots,
+    )
+    mcp = _AuditedServer(
         name=name,
         instructions=(
             "Strictly read-only macro and institutional flow monitoring server. "
@@ -853,6 +1016,7 @@ def create_mcp_server(
         ),
     )
 
+    mcp.service = service
     # ---- 5 Read-Only Resources ----
 
     @mcp.resource(
@@ -1011,6 +1175,9 @@ def create_mcp_server(
             end_date=end_date,
             limit=limit,
         ).model_dump(mode="json")
+
+    # ---- 2 Read-Only RFC-001 Efficiency Suite Tools ----
+    register_efficiency_tools(mcp, service, READ_ONLY_TOOL_ANNOTATIONS)
 
     return mcp, service
 
