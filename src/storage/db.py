@@ -464,6 +464,55 @@ class MacroFlowDB:
             payload=payload,
         )
 
+    def list_facts_snapshots(self, *, limit: int = 30) -> list[dict[str, Any]]:
+        """Return recent facts_snapshots metadata summaries without loading full payloads."""
+        rows = self.conn.execute(
+            """
+            SELECT snapshot_id, as_of_timestamp, regime_state, regime_probs, plumbing_status
+            FROM facts_snapshots
+            ORDER BY as_of_timestamp DESC
+            LIMIT ?
+            """,
+            [limit],
+        ).fetchall()
+        results: list[dict[str, Any]] = []
+        for row in rows:
+            probs = json.loads(row[3]) if isinstance(row[3], str) else (row[3] or {})
+            results.append(
+                {
+                    "snapshot_id": row[0],
+                    "as_of_timestamp": _to_utc(row[1]),
+                    "regime_state": row[2],
+                    "regime_probs": probs,
+                    "plumbing_status": row[4],
+                }
+            )
+        return results
+
+    def get_facts_snapshot_by_id(self, snapshot_id: str) -> FactsSnapshotRecord | None:
+        """Return a specific facts_snapshots row by snapshot_id."""
+        row = self.conn.execute(
+            """
+            SELECT snapshot_id, as_of_timestamp, regime_state, regime_probs, plumbing_status, payload
+            FROM facts_snapshots
+            WHERE snapshot_id = ?
+            LIMIT 1
+            """,
+            [snapshot_id],
+        ).fetchone()
+        if row is None:
+            return None
+        probs = json.loads(row[3]) if isinstance(row[3], str) else (row[3] or {})
+        payload = json.loads(row[5]) if isinstance(row[5], str) else (row[5] or {})
+        return FactsSnapshotRecord(
+            snapshot_id=row[0],
+            as_of_timestamp=_to_utc(row[1]),
+            regime_state=row[2],
+            regime_probs=probs,
+            plumbing_status=row[4],
+            payload=payload,
+        )
+
     def upsert_macro_thesis(self, record: MacroThesisRecord) -> None:
         """Idempotently upsert a macro trade thesis and its kill-switch config."""
         self.conn.execute(

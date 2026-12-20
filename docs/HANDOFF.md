@@ -2,59 +2,42 @@
 
 ## 1. 当前阶段与状态
 
-- **当前所处阶段**：`Phase 4（只读 MCP Server 与 LLM 语义/多空辩论工作流）` — Checkpoint 已通过，已合入 `main`
-- **工作分支**：`main`（`v0.4-phase4` 已合入并推送 `origin`）
-- **更新时间（UTC）**：`2026-12-20 01:22Z`
-- **人工 Checkpoint 状态**：`已通过`（Windows `stdio` 实测 5 Resources + 5 Tools、5 业务表零变动、`mcp_audit_logs` +7 审计落盘、真实快照简报 `consistency_audit.passed=True`）
+- **当前所处阶段**：`Phase 5（FastAPI 只读后端与无 K 线宏观指挥舱 UI，v2.0-mvp）` — Checkpoint 已通过，已合入 `main`
+- **工作分支 / 标签**：`main`（标签 `v2.0-mvp`）
+- **更新时间（UTC）**：`2026-12-20 02:10Z`
+- **人工 Checkpoint 状态**：`已通过`（桌面端 `1440×900` 与移动端 `390×844` 零 Console 报错、零 HTTP 失败、真实快照与全部黄金算例/防幻觉辩论简报通过、5 张业务表行数零变动、`mcp_audit_logs` `7 → 15`）
 
 ## 2. 数据库 Schema 与 `db.py` 增量（v1.0.0，零 DDL 变更）
 
 - `src/storage/schema.sql` 6 表一字未动：`raw_series`、`bsadf_critical_values`、`criticality_signals`、`facts_snapshots`、`macro_theses`、`mcp_audit_logs`。
-- **Phase 3 已有 `macro_theses` 接口**：`upsert_macro_thesis`、`query_macro_theses`、`update_macro_thesis_status`。
-- **Phase 4 新增 `mcp_audit_logs` 接口（`src/storage/db.py`）**：
-  - `insert_mcp_audit_log(record: McpAuditLogRecord) -> None`（严格只追加 `INSERT`，无 `UPDATE`/`DELETE`）
-  - `query_mcp_audit_logs(*, limit: int = 50, endpoint_name: str | None = None) -> list[McpAuditLogRecord]`（按 `called_at DESC` 只读查询）
+- **Phase 5 新增只读方法（`src/storage/db.py`）**：
+  - `list_facts_snapshots(*, limit: int = 30) -> list[dict[str, Any]]`（仅查元数据列，不拉取大字段 `payload`）
+  - `get_facts_snapshot_by_id(snapshot_id: str) -> FactsSnapshotRecord | None`
+- **既有增量**：Phase 3 `upsert_macro_thesis` / `query_macro_theses` / `update_macro_thesis_status`；Phase 4 只追加 `insert_mcp_audit_log` / 只读 `query_mcp_audit_logs`。
 
-## 3. Phase 4 核心模块契约（供 Phase 5 直接复用）
+## 3. Phase 5 核心模块契约（`v2.0-mvp`）
 
-### 3.1 只读 MCP Server（`src/mcp_server/`，基于 `mcp>=2.0.0` `MCPServer`）
-- **依赖版本**：`mcp==2.4.0`（官方 2.x 已将 `FastMCP` 重命名为 `mcp.server.mcpserver.MCPServer`）、`google-genai==3.12.0`、`openai==3.74.1`。
-- **Windows `stdio` 零污染与短连接释放锁**：
-  - `server.py` 顶部导入第三方库前即调用 `_configure_stdio_hygiene()` 将 `logging`/`warnings` 强制定向至 `sys.stderr`（子进程导入 `stdout == b""`）。
-  - 每次 MCP 请求复用单个短生命周期 DuckDB 连接（`_open_request_db` 含锁冲突退避重试），依次完成业务只读查询与 `insert_mcp_audit_log`，并在 `finally` 立即 `close()` 释放 Windows 文件锁。
-- **`audit_logger.py`**：
-  - `generate_trace_id() -> str`、`compute_response_sha256(*, data, as_of_timestamp, snapshot_id, data_freshness_warnings) -> str`（仅哈希规范化业务载荷，排除 `trace_id` 与 `response_hash`）。
-  - `McpAuditLogger.record_and_wrap(db, *, endpoint_type, endpoint_name, request_args, data, as_of_timestamp, snapshot_id=None, data_freshness_warnings=()) -> McpResponseEnvelope`（Fail-Closed，`read_only=True`）。
-- **`server.py`**（`create_mcp_server(db_path=None, *, db=None) -> tuple[MCPServer, MacroFlowReadOnlyService]`、`main()`）：
-  - **5 只读 Resources**：`macro://snapshot/latest`、`macro://plumbing/daily`、`macro://positioning/weekly`、`macro://criticality/daily`、`macro://risk/kill-switches`（硬锁 `mutate_status=False`）。
-  - **5 只读 Tools**（均显式声明 `ToolAnnotations(readOnlyHint=True, destructiveHint=False, idempotentHint=True, openWorldHint=False)`）：
-    - `simulate_deleveraging_shock(rho_new, vol_multiplier=1.0, rp_pool_bn=400.0, vc_pool_bn=300.0, target_vol=0.10, equity_vol=None, bond_vol=None, rho_old=None)`
-    - `calculate_position_size(equity, max_risk_pct, horizon_vol, k_sigma=1.0, direction="LONG", cross_validation_tag=None, asset_key=None)`
-    - `run_cross_currency_basis(sofr_price, estr_price, fx_near, fx_far, days=91)`
-    - `run_criticality_scan(series_id, as_of_date)`（兼容 `QQQ`/`GOLD`/`US10Y`/`BTC`/`QQQ_VS_REAL10Y` 与完整 ID；`YYYY-MM-DD` 统一规范化为 `23:59:59Z`；强制 `persist=False`，严禁在线 Wild Bootstrap / 实盘 GSADF）
-    - `query_point_in_time(series_id, as_of_date, start_date=None, end_date=None, limit=200)`（`FRED:WTREGEN` 自动附口径告警）
+### 3.1 FastAPI 严格只读后端（`src/api/`）
+- **启动入口**：`uv run python -m src.api.main` 或 `uv run uvicorn src.api.app:app --host 127.0.0.1 --port 8000`；`create_app(db_path=..., db=..., llm_client=..., cors_origins=...)`。
+- **Windows 并发与释锁（`deps.py`）**：进程级 `threading.RLock()` 串行保护短生命周期 `MacroFlowDB(db_path)`（统一连接配置，不混开 `read_only=True/False`），含 5 次 `duckdb.IOException` 指数退避重试与 `finally: db.close()` 即时释锁；内存有界 LRU 辩论缓存（16 条）。
+- **硬安全门控**：全部 POST 模型启用 `ConfigDict(extra="forbid")`；无 `PUT`/`PATCH`/`DELETE` 与交易路由；`risk/kill-switches` 硬锁 `mutate_status=False`；`debate/run` 服务端硬锁 `strict_block=True` 且默认 `provider="mock"`。
+- **13 个 `/api/v1/*` 只读端点**：
+  - 纯展示零库写（10）：`GET /health`、`GET /snapshot/latest`、`GET /snapshots`、`GET /snapshots/{snapshot_id}`、`GET /plumbing/net-liquidity`、`GET /rates-credit`、`GET /criticality`、`GET /criticality/{asset_key}/history`（禁在线 Wild Bootstrap / 实盘 GSADF）、`GET /debate/latest`、`POST /debate/run`。
+  - 经 `McpAuditLogger` 写 `mcp_audit_logs`（3）：`GET /risk/kill-switches`、`POST /simulate/deleveraging`（附 29 点 `rho_curve`）、`POST /simulate/position-size`。
 
-### 3.2 LLM 语义与多空辩论层（`src/reasoning/`）
-- **`llm_client.py`**：`BaseLLMClient`、`GeminiLLMClient`、`OpenAICompatibleLLMClient`、`MockLLMClient`（确定性离线默认）、`create_llm_client(config=None, *, settings=None) -> BaseLLMClient`；`Settings` 新增 `LLM_PROVIDER`（默认 `mock`）、`LLM_MODEL`、`GEMINI_API_KEY`、`OPENAI_API_KEY`、`LLM_API_KEY`、`LLM_BASE_URL`、`LLM_TEMPERATURE`、`LLM_TIMEOUT_SECONDS`。
-- **`policy_scorer.py`**：先 `difflib` 抽句/词组差异，再 LLM 五档评分（`-1.0/-0.5/0.0/0.5/1.0`），后置强校验 `score <-> tier` 与原文引文存在性。
-  - `compute_policy_sentence_diffs(previous_text, current_text) -> list[RawSentenceDiff]`
-  - `score_policy_document(*, source, current_text, llm_client, previous_text=None, document_date=None) -> PolicyScoreResult`
-- **`debate_workflow.py`**（3 节点顺序辩论 + 确定性防幻觉硬门控）：
-  - `extract_ground_truth_registry(facts, *, policy_context=()) -> dict[str, RegistryValue]`（含 `policy.<SOURCE>.hawk_dove_score`/`tier` 白名单）
-  - `verify_debate_numeric_consistency(facts, bull, bear, judge, *, policy_context=()) -> ConsistencyAuditReport`（支持小数↔百分比等价换算、英文词边界 `\b...\b` 与中文精确技术分析禁用词拦截、正文未支撑概率与违规裸空阻断）
-  - `run_macro_debate_workflow(facts, llm_client, *, policy_context=(), strict_block=True) -> DebateWorkflowReport`
-  - `render_macro_briefing_markdown(facts, report, *, trace_id=None) -> str`；CLI：`python -m src.reasoning.debate_workflow --db data/macroflow.duckdb --provider mock`
+### 3.2 Next.js 15 无 K 线宏观指挥舱（`web/`）
+- **技术栈与启动**：Next.js `15.5.31`（默认 Webpack 构建）+ React 19 + TypeScript + Tailwind CSS 3.4 + 按需注册 ECharts `5.6`（`src/lib/echarts.ts` 仅注册 `Line`/`Bar`/`Scatter`/`Heatmap`，物理排除 K 线模块）。Windows 命令使用 `npm.cmd run dev` / `build` / `start` / `lint`（`127.0.0.1:3000`）。
+- **核心组件与防抖控频**：`EChartBox`（`'use client'` + `useEffect` + `ResizeObserver` + `dispose()`）；`TopStatusBar`（四灯 + 时效预警条，桌面端 `lg:sticky lg:top-0`、移动端自然滚动无遮挡）；`PlumbingPanel`（周三对齐净流动性 446 期 + SRF > $10B 压力警示）；`RatesCreditPanel`（曲线四象限 + 拍卖微观 + 合成 EUR/USD 基差）；`CriticalityPanel`（4+1 多尺度 LPPLS 热力图 + BSADF 对比 + 历史抽屉）；`RiskSimulatorWorkbench`（滑块拖动中基于 `rho_curve` 即时插值预览，松手/`300ms` 防抖/预设才发后端请求 + 波动率定仓）；`KillSwitchPanel`；`DebateBriefingPanel`（三栏 + Markdown + 拦截态隐藏 `judge_verdict`）。
+- **静态合规防线**：`tests/test_api.py` 以英文单词边界正则与禁用词列表扫描 `src/api/`、`web/src/` 与 `web/package.json`，确保零 K 线/零 TradingView/零 TA 指标。
 
-## 4. Phase 3 既有契约摘要（`FactsPayload` `schema_version="phase3_v1"`）
+## 4. Phase 3–4 既有契约摘要
 
-- 顶层字段：`snapshot_id`、`as_of_timestamp`、`plumbing_status`、`regime`（`RegimeAssessment`，`HMM_3STATE_GAUSSIAN` 6 维含 `FRED:BAA10Y`，升险 2 日/退回 5 日）、`cross_validation_tags`、`risk_controls`（默认 `mutate_status=False`）、`liquidity_plumbing`、`rates_credit`、`fx_offshore`、`positioning_flows`、`criticality`、`data_freshness_warnings`、`metadata`。
-- 核心计算与调度：`regime_hmm.py`（`evaluate_regime_hmm`、`run_walkforward_hmm_backtest`）、`risk_engine.py`（`calculate_volatility_scaled_size`、`audit_effective_independent_bets`、`evaluate_cross_validation_action`、`evaluate_all_active_theses`）、`feature_panel.py`（Tier 1 主干独立 `dropna`，Tier 2 `LEFT JOIN`）、`scheduler/jobs.py`（APScheduler 6 任务，仅周日跑 Wild Bootstrap）。
+- **`FactsPayload`（`schema_version="phase3_v1"`）**：`snapshot_id`、`as_of_timestamp`、`plumbing_status`、`regime`（`HMM_3STATE_GAUSSIAN` 6 维含 `FRED:BAA10Y`）、`cross_validation_tags`、`risk_controls`（`mutate_status=False`）、`liquidity_plumbing`、`rates_credit`、`fx_offshore`、`positioning_flows`、`criticality`、`data_freshness_warnings`、`metadata`。
+- **只读 MCP Server（`src/mcp_server/`，基于 `mcp==2.4.0`）**：5 只读 Resources（`macro://snapshot/latest`、`macro://plumbing/daily`、`macro://positioning/weekly`、`macro://criticality/daily`、`macro://risk/kill-switches`）+ 5 只读 Tools（`simulate_deleveraging_shock`、`calculate_position_size`、`run_cross_currency_basis`、`run_criticality_scan`、`query_point_in_time`），`stdio` 日志全定向 `stderr`。
+- **LLM 语义层（`src/reasoning/`）**：`llm_client.py`（`GeminiLLMClient`/`OpenAICompatibleLLMClient`/`MockLLMClient`）、`policy_scorer.py`（`difflib` + 五档评分）、`debate_workflow.py`（Bull → Bear → Judge + 确定性防幻觉硬门控）。
 
-## 5. 本地 DuckDB 覆盖与测试基线
+## 5. 本地 DuckDB 覆盖与验收基线（`v2.0-mvp`）
 
-- **DuckDB（`data/macroflow.duckdb`）**：`raw_series` `83,422` 行（`CFTC` 2015–2026、Tier 1 主干 `2018-04-03..2026-12-18`、DTS/Repo 零断档；`BAMLH0A0HYM2` Tier 2、`RDE` 0 行降级）、`bsadf_critical_values` `5`、`criticality_signals` `5`、`facts_snapshots` `2`（最新 `snap_20261219T235900Z_511e96cf`）、`macro_theses` `0`、`mcp_audit_logs` `7`（实测留痕）。
-- **代码质量与离线回归基线**：`ruff check src tests` 全绿；`src/storage/schema.sql` 零改动；`pytest -m "not live"` → **`78 passed, 1 deselected`**（Phase 1–3 共 65 条 + Phase 4 共 13 条）。
-
-## 6. Phase 5 待办入口
-
-- 构建无 K 线宏观指挥舱：`src/api/`（FastAPI 只读封装 `FactsPayload` / `MacroFlowReadOnlyService` / `debate_workflow` / `policy_scorer` / `simulate_deleveraging_shock` / `calculate_position_size`）+ `web/`（Next.js App Router + Tailwind + ECharts），严禁任何 K 线/均线/RSI/MACD 等技术分析图表组件，并完成内置浏览器全页面巡检与回归验收。
+- **DuckDB（`data/macroflow.duckdb`）**：`raw_series` `83,422` 行、`bsadf_critical_values` `5`、`criticality_signals` `5`、`facts_snapshots` `2`（最新 `snap_20261219T235900Z_511e96cf`）、`macro_theses` `0`、`mcp_audit_logs` `15`。
+- **纯净代码树质量基线**：`ruff check src tests` 全绿；`src/storage/schema.sql` 零改动；`pytest -m "not live"` → **`88 passed, 1 deselected`**（Phase 1–4 共 78 条 + Phase 5 新增 10 条）；`web/` `tsc --noEmit`、`npm.cmd run lint`、`npm.cmd run build` 全绿（`First Load JS: 356 kB`）。
+- **里程碑状态**：`v2.0-mvp` 五阶段闭环完成；后续增强需先经人工规划评审。

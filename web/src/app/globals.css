@@ -1,0 +1,45 @@
+@tailwind base;
+@tailwind components;
+@tailwind utilities;
+
+:root {
+  color-scheme: dark;
+}
+
+html,
+body {
+  background-color: #080c14;
+  color: #e5edf8;
+  font-feature-settings: "tnum" on, "lnum" on;
+}
+
+.tabular-nums {
+  font-variant-numeric: tabular-nums;
+}
+
+.panel-card {
+  @apply rounded-xl border border-terminal-border bg-terminal-surface/95 shadow-lg shadow-black/25;
+}
+
+.metric-chip {
+  @apply rounded-lg border border-terminal-border/80 bg-terminal-elevated/80 px-3 py-2.5;
+}
+
+/* Custom sleek dark scrollbars */
+::-webkit-scrollbar {
+  width: 8px;
+  height: 8px;
+}
+
+::-webkit-scrollbar-track {
+  background: #080c14;
+}
+
+::-webkit-scrollbar-thumb {
+  background: #223047;
+  border-radius: 4px;
+}
+
+::-webkit-scrollbar-thumb:hover {
+  background: #334866;
+}
