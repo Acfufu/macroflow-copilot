@@ -4,8 +4,8 @@ from __future__ import annotations
 
 import io
 from collections import defaultdict
-from collections.abc import Callable
-from datetime import date
+from collections.abc import Callable, Sequence
+from datetime import date, timedelta
 from typing import Any
 
 import httpx
@@ -24,6 +24,7 @@ from src.ingestion.base import (
     IngestionError,
     SchemaDriftError,
     compute_release_timestamp,
+    is_us_business_day,
 )
 from src.storage.models import RawSeriesRecord, parse_optional_float
 
@@ -122,6 +123,89 @@ def _check_percentile_monotonicity(row: NyFedRefRateRow) -> None:
                 f"NY Fed {row.type} percentile inversion on {row.effectiveDate}: "
                 f"{left_lbl}={left_val} > {right_lbl}={right_val}"
             )
+
+
+SRF_FACILITY_START_DATE = date(2021, 7, 28)
+
+
+def _is_overnight_term(term: str | None) -> bool:
+    """Return True when ``term`` is missing/blank or indicates an overnight operation."""
+    if term is None:
+        return True
+    cleaned = term.strip().lower()
+    return cleaned == "" or "overnight" in cleaned
+
+
+def _repo_facility_era(obs_dt: date) -> str:
+    return "PRE_SRF_TEMP_REPO" if obs_dt < SRF_FACILITY_START_DATE else "SRF"
+
+
+def fill_zero_repo_business_days(
+    records: Sequence[RawSeriesRecord],
+    start_date: date,
+    end_date: date,
+    *,
+    series_ids: tuple[str, ...] = ("NYFED:SRF_TAKEUP", "NYFED:ONRRP_TAKEUP"),
+) -> list[RawSeriesRecord]:
+    """Append explicit ``0.0`` rows strictly for missing US business days.
+
+    Safety lock: extracts the exact set of ``observation_date`` values already
+    present in ``records`` for each series_id first, and NEVER emits a second
+    ``0.0`` row on any date that already has a real operation record.
+    """
+    existing_dates_by_sid: dict[str, set[date]] = {sid: set() for sid in series_ids}
+    for rec in records:
+        if rec.series_id in existing_dates_by_sid:
+            existing_dates_by_sid[rec.series_id].add(rec.observation_date)
+
+    filled: list[RawSeriesRecord] = list(records)
+    cur = start_date
+    while cur <= end_date:
+        if is_us_business_day(cur):
+            for sid in series_ids:
+                if cur in existing_dates_by_sid[sid]:
+                    continue
+                if sid == "NYFED:SRF_TAKEUP":
+                    rel_ts = compute_release_timestamp(cur, ReleaseScheduleRule.NYFED_SRF_1545_ET)
+                    meta: dict[str, Any] = {
+                        "raw_unit": RawUnit.USD.value,
+                        "canonical_unit": CanonicalUnit.USD_MILLIONS.value,
+                        "unit_multiplier": 1e-6,
+                        "operation_category": "SRF_REPO",
+                        "operation_count": 0,
+                        "overnight_op_count": 0,
+                        "term_op_count": 0,
+                        "overnight_repo_usd_m": 0.0,
+                        "term_repo_usd_m": 0.0,
+                        "total_repo_usd_m": 0.0,
+                        "facility_era": _repo_facility_era(cur),
+                        "zero_filled_no_operation": True,
+                        "srf_pressure_threshold_usd_millions": 10000.0,
+                    }
+                else:
+                    rel_ts = compute_release_timestamp(cur, ReleaseScheduleRule.NYFED_ONRRP_1315_ET)
+                    meta = {
+                        "raw_unit": RawUnit.USD.value,
+                        "canonical_unit": CanonicalUnit.USD_MILLIONS.value,
+                        "unit_multiplier": 1e-6,
+                        "operation_category": "ON_RRP",
+                        "operation_count": 0,
+                        "zero_filled_no_operation": True,
+                    }
+                filled.append(
+                    RawSeriesRecord(
+                        series_id=sid,
+                        source="NYFED",
+                        observation_date=cur,
+                        release_timestamp=rel_ts,
+                        value=0.0,
+                        metadata=meta,
+                    )
+                )
+        cur += timedelta(days=1)
+
+    filled.sort(key=lambda r: (r.series_id, r.observation_date, r.release_timestamp))
+    return filled
 
 
 class NyFedMarketsIngestor(BaseIngestor):
@@ -223,15 +307,22 @@ class NyFedMarketsIngestor(BaseIngestor):
     def _aggregate_repo_operations(ops_raw: list[dict[str, Any]]) -> list[RawSeriesRecord]:
         """Aggregate raw Repo/SRF and Reverse Repo/ON RRP operations by observation date.
 
-        When ``operationId`` is present, duplicate entries with the same
-        ``(op_type, operationDate, operationId)`` are deduplicated. When
-        ``operationId`` is missing or blank, every distinct entry is preserved
-        so morning and afternoon SRF operations (even with equal amounts) are
-        always summed rather than overwritten.
+        - When ``operationId`` is present, duplicate entries with the same
+          ``(op_type, operationDate, operationId)`` are deduplicated. When
+          ``operationId`` is missing or blank, every distinct entry is preserved
+          so morning and afternoon SRF operations (even with equal amounts) are
+          always summed rather than overwritten.
+        - For Repo operations, ``NYFED:SRF_TAKEUP.value`` strictly tracks
+          **Overnight Repo** accepted USD_MILLIONS (matching permanent SRF
+          semantics). Term Repo amounts are preserved separately inside
+          ``metadata['term_repo_usd_m']`` and ``metadata['total_repo_usd_m']``.
         """
-        srf_by_date: dict[date, float] = defaultdict(float)
+        srf_overnight_usd: dict[date, float] = defaultdict(float)
+        srf_term_usd: dict[date, float] = defaultdict(float)
+        srf_overnight_counts: dict[date, int] = defaultdict(int)
+        srf_term_counts: dict[date, int] = defaultdict(int)
+        srf_dates: set[date] = set()
         onrrp_by_date: dict[date, float] = defaultdict(float)
-        srf_counts: dict[date, int] = defaultdict(int)
         onrrp_counts: dict[date, int] = defaultdict(int)
         seen_op_ids: set[tuple[str, date, str]] = set()
 
@@ -249,12 +340,24 @@ class NyFedMarketsIngestor(BaseIngestor):
                 onrrp_by_date[row.operationDate] += amt_usd
                 onrrp_counts[row.operationDate] += 1
             elif "repo" in op_type:
-                srf_by_date[row.operationDate] += amt_usd
-                srf_counts[row.operationDate] += 1
+                srf_dates.add(row.operationDate)
+                if _is_overnight_term(row.term):
+                    srf_overnight_usd[row.operationDate] += amt_usd
+                    srf_overnight_counts[row.operationDate] += 1
+                else:
+                    srf_term_usd[row.operationDate] += amt_usd
+                    srf_term_counts[row.operationDate] += 1
 
         records: list[RawSeriesRecord] = []
-        for obs_dt, total_usd in sorted(srf_by_date.items()):
-            val_m, mult = normalize_value(total_usd, RawUnit.USD, CanonicalUnit.USD_MILLIONS)
+        for obs_dt in sorted(srf_dates):
+            on_m, mult = normalize_value(
+                srf_overnight_usd[obs_dt], RawUnit.USD, CanonicalUnit.USD_MILLIONS
+            )
+            term_m, _ = normalize_value(
+                srf_term_usd[obs_dt], RawUnit.USD, CanonicalUnit.USD_MILLIONS
+            )
+            on_val = float(on_m or 0.0)
+            term_val = float(term_m or 0.0)
             records.append(
                 RawSeriesRecord(
                     series_id="NYFED:SRF_TAKEUP",
@@ -263,13 +366,20 @@ class NyFedMarketsIngestor(BaseIngestor):
                     release_timestamp=compute_release_timestamp(
                         obs_dt, ReleaseScheduleRule.NYFED_SRF_1545_ET
                     ),
-                    value=val_m,
+                    value=on_val,
                     metadata={
                         "raw_unit": RawUnit.USD.value,
                         "canonical_unit": CanonicalUnit.USD_MILLIONS.value,
                         "unit_multiplier": mult,
                         "operation_category": "SRF_REPO",
-                        "operation_count": srf_counts[obs_dt],
+                        "operation_count": srf_overnight_counts[obs_dt] + srf_term_counts[obs_dt],
+                        "overnight_op_count": srf_overnight_counts[obs_dt],
+                        "term_op_count": srf_term_counts[obs_dt],
+                        "overnight_repo_usd_m": on_val,
+                        "term_repo_usd_m": term_val,
+                        "total_repo_usd_m": on_val + term_val,
+                        "facility_era": _repo_facility_era(obs_dt),
+                        "zero_filled_no_operation": False,
                         "srf_pressure_threshold_usd_millions": 10000.0,
                     },
                 )
@@ -291,6 +401,7 @@ class NyFedMarketsIngestor(BaseIngestor):
                         "unit_multiplier": mult,
                         "operation_category": "ON_RRP",
                         "operation_count": onrrp_counts[obs_dt],
+                        "zero_filled_no_operation": False,
                     },
                 )
             )
@@ -341,37 +452,51 @@ class NyFedMarketsIngestor(BaseIngestor):
         self,
         start_date: date,
         end_date: date,
+        *,
+        chunk_days: int = 365,
+        fill_zero_business_days: bool = False,
     ) -> list[RawSeriesRecord]:
         """Fetch Repo (SRF) and Reverse Repo (ON RRP) operations over a date range.
 
-        Queries NY Fed's official ``/rp/results/search.json`` route with
-        ``startDate``, ``endDate``, and ``operationTypes`` parameters (filtering
-        is also enforced client-side inside ``_aggregate_repo_operations``).
-        Falls back gracefully to ``/last/100.json`` on HTTP 400/404.
+        Splits ranges longer than ``chunk_days`` into sequential yearly chunks
+        against NY Fed's official ``/rp/results/search.json`` route so multi-year
+        historical pulls never time out or silently truncate. Optionally appends
+        explicit ``0.0`` rows strictly for missing US business days.
         """
+        if start_date > end_date:
+            return []
         search_url = f"{self.settings.nyfed_api_base_url}/rp/results/search.json"
-        urls: list[tuple[str, dict[str, Any] | None]] = [
-            (
-                search_url,
-                {
-                    "startDate": start_date.isoformat(),
-                    "endDate": end_date.isoformat(),
-                    "operationTypes": "Repo",
-                },
-            ),
-            (
-                search_url,
-                {
-                    "startDate": start_date.isoformat(),
-                    "endDate": end_date.isoformat(),
-                    "operationTypes": "Reverse Repo",
-                },
-            ),
-        ]
+        is_long_range = (end_date - start_date).days > chunk_days
+        ops_raw: list[dict[str, Any]] = []
+        cursor = start_date
+
         try:
-            return self._fetch_repo_urls(urls)
+            while cursor <= end_date:
+                chunk_end = min(cursor + timedelta(days=max(1, chunk_days) - 1), end_date)
+                for op_type in ("Repo", "Reverse Repo"):
+                    params = {
+                        "startDate": cursor.isoformat(),
+                        "endDate": chunk_end.isoformat(),
+                        "operationTypes": op_type,
+                    }
+                    payload = self.get_json(search_url, params=params)
+                    envelope = _RepoEnvelope.model_validate(payload)
+                    batch = envelope.repo.get("operations")
+                    if not isinstance(batch, list):
+                        raise SchemaDriftError(
+                            f"NY Fed repo payload at {search_url} missing 'repo.operations' list"
+                        )
+                    ops_raw.extend(batch)
+                cursor = chunk_end + timedelta(days=1)
         except IngestionError:
+            if is_long_range:
+                raise
             return self.fetch_repo_operations(last_n=100)
+
+        records = self._aggregate_repo_operations(ops_raw)
+        if fill_zero_business_days:
+            records = fill_zero_repo_business_days(records, start_date, end_date)
+        return records
 
     def fetch_soma_summary(self) -> list[RawSeriesRecord]:
         """Fetch SOMA weekly holdings summary normalized from raw USD to USD_MILLIONS."""

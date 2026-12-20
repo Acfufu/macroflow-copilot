@@ -2,6 +2,7 @@
 
 from __future__ import annotations
 
+from collections.abc import Sequence
 from enum import StrEnum
 from pathlib import Path
 from typing import Literal
@@ -112,6 +113,82 @@ class SeriesSpec(BaseModel):
 
 FORBIDDEN_NET_LIQUIDITY_SERIES: frozenset[str] = frozenset({"WTREGEN", "FRED:WTREGEN"})
 NET_LIQUIDITY_SERIES: tuple[str, str, str] = ("FRED:WALCL", "FRED:WDTGAL", "FRED:RRPONTSYD")
+
+FeatureTier = Literal["TIER_1_BACKBONE", "TIER_2_OVERLAY"]
+
+# Tier 1: Seamless 2018-04..2026-12 backbone series eligible for strict PIT intersection
+TIER1_BACKBONE_SERIES: frozenset[str] = frozenset(
+    {
+        "FRED:WALCL",
+        "FRED:WDTGAL",
+        "FRED:WRESBAL",
+        "FRED:RRPONTSYD",
+        "FRED:IOER",
+        "FRED:IORB",
+        "FRED:SOFR",
+        "FRED:EFFR",
+        "FRED:BAA10Y",
+        "FRED:DGS10",
+        "FRED:DGS2",
+        "FRED:T10Y2Y",
+        "FRED:T10YIE",
+        "FRED:DTWEXBGS",
+        "NYFED:SOFR",
+        "NYFED:EFFR",
+        "NYFED:TGCR",
+        "NYFED:BGCR",
+        "NYFED:SRF_TAKEUP",
+        "NYFED:ONRRP_TAKEUP",
+        "NYFED:SOMA_TOTAL",
+        "NYFED:ACMTP10",
+        "NYFED:ACMRNY10",
+        "TREASURY:DTS_TGA",
+        "TREASURY:AUCTION_3Y",
+        "TREASURY:AUCTION_10Y",
+        "TREASURY:AUCTION_30Y",
+        "OFR:FSI",
+        "OFR:FSI_CREDIT",
+        "OFR:FSI_EQUITY",
+        "OFR:FSI_FUNDING",
+        "OFR:FSI_SAFE_ASSETS",
+        "OFR:FSI_VOLATILITY",
+        "OFR:REPO-DVP_AR_G30-P",
+        "FED:EBP",
+        "FED:GZ_SPREAD",
+        "FED:EBP_RECESSION_PROB",
+        "MKT:SPY",
+        "MKT:TLT",
+        "MKT:QQQ",
+        "MKT:GLD",
+        "MKT:BTC",
+        "CFTC:TFF_FUT_043602",
+        "CFTC:TFF_FUT_13874A",
+        "CFTC:TFF_FUT_097741",
+        "CFTC:TFF_FUT_099741",
+        "CFTC:TFF_CMB_043602",
+        "CFTC:TFF_CMB_13874A",
+        "CFTC:TFF_CMB_097741",
+        "CFTC:TFF_CMB_099741",
+    }
+)
+
+# Tier 2: Short-history / license-capped overlays (LEFT JOIN + availability mask ONLY)
+TIER2_OVERLAY_SERIES: frozenset[str] = frozenset(
+    {
+        "FRED:BAMLH0A0HYM2",
+        "NYFED:RDE",
+    }
+)
+
+
+def assert_no_tier2_in_backbone(series_ids: Sequence[str]) -> None:
+    """Block license-capped / short-history Tier 2 series from Tier 1 dropna intersections."""
+    forbidden = sorted({sid.strip() for sid in series_ids if sid.strip() in TIER2_OVERLAY_SERIES})
+    if forbidden:
+        raise ValueError(
+            f"Tier 2 overlay series {forbidden} are strictly forbidden in Tier 1 backbone "
+            "dropna(how='any') intersections. Mount them via LEFT JOIN with availability masks."
+        )
 
 
 def assert_allowed_net_liquidity_series(series_code: str) -> None:
