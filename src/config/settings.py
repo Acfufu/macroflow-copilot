@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 from pathlib import Path
+from typing import Literal
 
 from pydantic import Field, field_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
@@ -21,6 +22,17 @@ class Settings(BaseSettings):
     fred_api_key: str | None = Field(default=None, alias="FRED_API_KEY")
     cftc_app_token: str | None = Field(default=None, alias="CFTC_APP_TOKEN")
     databento_api_key: str | None = Field(default=None, alias="DATABENTO_API_KEY")
+
+    llm_provider: Literal["mock", "gemini", "openai_compat"] = Field(
+        default="mock", alias="LLM_PROVIDER"
+    )
+    llm_model: str = Field(default="gemini-2.5-flash", alias="LLM_MODEL")
+    gemini_api_key: str | None = Field(default=None, alias="GEMINI_API_KEY")
+    openai_api_key: str | None = Field(default=None, alias="OPENAI_API_KEY")
+    llm_api_key: str | None = Field(default=None, alias="LLM_API_KEY")
+    llm_base_url: str | None = Field(default=None, alias="LLM_BASE_URL")
+    llm_temperature: float = Field(default=0.1, ge=0.0, le=1.0, alias="LLM_TEMPERATURE")
+    llm_timeout_s: float = Field(default=60.0, gt=0.0, alias="LLM_TIMEOUT_SECONDS")
 
     db_path: Path = Field(default=Path("data/macroflow.duckdb"), alias="MACROFLOW_DB_PATH")
     parquet_dir: Path = Field(default=Path("data/parquet"), alias="MACROFLOW_PARQUET_DIR")
@@ -56,7 +68,16 @@ class Settings(BaseSettings):
     binance_vision_base_url: str = "https://data-api.binance.vision/api/v3/klines"
     coinbase_exchange_base_url: str = "https://api.exchange.coinbase.com"
 
-    @field_validator("fred_api_key", "cftc_app_token", "databento_api_key", mode="before")
+    @field_validator(
+        "fred_api_key",
+        "cftc_app_token",
+        "databento_api_key",
+        "gemini_api_key",
+        "openai_api_key",
+        "llm_api_key",
+        "llm_base_url",
+        mode="before",
+    )
     @classmethod
     def _empty_str_to_none(cls, v: object) -> object:
         if isinstance(v, str) and not v.strip():

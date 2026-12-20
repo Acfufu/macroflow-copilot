@@ -16,6 +16,7 @@ from src.storage.models import (
     CriticalitySignalRecord,
     FactsSnapshotRecord,
     MacroThesisRecord,
+    McpAuditLogRecord,
     RawSeriesRecord,
     ThesisStatusLiteral,
     ensure_utc_timestamp,
@@ -551,3 +552,78 @@ class MacroFlowDB:
             [status, thesis_id],
         )
         return True
+
+    def insert_mcp_audit_log(self, record: McpAuditLogRecord) -> None:
+        """Strictly append-only insert into mcp_audit_logs (no UPDATE/DELETE)."""
+        called_at = (
+            ensure_utc_timestamp(record.called_at)
+            if record.called_at is not None
+            else datetime.now(UTC)
+        )
+        self.conn.execute(
+            """
+            INSERT INTO mcp_audit_logs (
+                trace_id, called_at, endpoint_type, endpoint_name,
+                request_args, snapshot_id, response_hash
+            )
+            VALUES (?, ?, ?, ?, CAST(? AS JSON), ?, ?)
+            """,
+            [
+                record.trace_id,
+                called_at,
+                record.endpoint_type,
+                record.endpoint_name,
+                json.dumps(record.request_args, ensure_ascii=False, sort_keys=True, default=str),
+                record.snapshot_id,
+                record.response_hash,
+            ],
+        )
+
+    def query_mcp_audit_logs(
+        self,
+        *,
+        limit: int = 50,
+        endpoint_name: str | None = None,
+    ) -> list[McpAuditLogRecord]:
+        """Read-only query of mcp_audit_logs ordered newest first."""
+        if limit <= 0:
+            raise ValueError(f"limit must be positive, got {limit}")
+        if endpoint_name is not None:
+            rows = self.conn.execute(
+                """
+                SELECT trace_id, called_at, endpoint_type, endpoint_name,
+                       request_args, snapshot_id, response_hash
+                FROM mcp_audit_logs
+                WHERE endpoint_name = ?
+                ORDER BY called_at DESC, trace_id DESC
+                LIMIT ?
+                """,
+                [endpoint_name, limit],
+            ).fetchall()
+        else:
+            rows = self.conn.execute(
+                """
+                SELECT trace_id, called_at, endpoint_type, endpoint_name,
+                       request_args, snapshot_id, response_hash
+                FROM mcp_audit_logs
+                ORDER BY called_at DESC, trace_id DESC
+                LIMIT ?
+                """,
+                [limit],
+            ).fetchall()
+
+        results: list[McpAuditLogRecord] = []
+        for trace_id, called_at, ep_type, ep_name, req_raw, snap_id, resp_hash in rows:
+            req_args = json.loads(req_raw) if isinstance(req_raw, str) else (req_raw or {})
+            results.append(
+                McpAuditLogRecord(
+                    trace_id=trace_id,
+                    called_at=_to_utc(called_at) if called_at is not None else None,
+                    endpoint_type=ep_type,
+                    endpoint_name=ep_name,
+                    request_args=req_args,
+                    snapshot_id=snap_id,
+                    response_hash=resp_hash,
+                )
+            )
+        return results
