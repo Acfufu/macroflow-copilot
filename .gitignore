@@ -12,6 +12,9 @@ data/
 data/raw/
 data/snapshots/
 
+# Local personal trading journals (NEVER commit)
+journals/
+
 # Logs
 logs/
 *.log

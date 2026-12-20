@@ -6,6 +6,8 @@ import hashlib
 import json
 import uuid
 from collections.abc import Sequence
+from contextvars import ContextVar
+from dataclasses import dataclass
 from datetime import UTC, datetime
 from typing import Any, Literal
 
@@ -76,6 +78,16 @@ class McpResponseEnvelope(BaseModel):
         return ensure_utc_timestamp(v)
 
 
+@dataclass
+class AuditScope:
+    trace: str
+    attempted: bool = False
+    written: bool = False
+
+
+current_scope: ContextVar[AuditScope | None] = ContextVar("mcp_request", default=None)
+
+
 class McpAuditLogger:
     """Fail-closed audit logger writing every read-only MCP call to DuckDB."""
 
@@ -98,7 +110,16 @@ class McpAuditLogger:
         """
         as_of_utc = ensure_utc_timestamp(as_of_timestamp)
         warnings_list = list(data_freshness_warnings)
-        trace_id = generate_trace_id()
+        scope = current_scope.get()
+        trace_id = scope.trace if scope else generate_trace_id()
+        if scope:
+            if scope.attempted:
+                raise RuntimeError("Duplicate audit")
+            scope.attempted = True
+            request_args = {
+                **request_args,
+                "status": request_args.get("status", "DEGRADED" if warnings_list else "OK"),
+            }
         response_hash = compute_response_sha256(
             data=data,
             as_of_timestamp=as_of_utc,
@@ -115,6 +136,8 @@ class McpAuditLogger:
             response_hash=response_hash,
         )
         db.insert_mcp_audit_log(record)
+        if scope:
+            scope.written = True
 
         return McpResponseEnvelope(
             trace_id=trace_id,
