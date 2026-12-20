@@ -34,6 +34,9 @@ htmlcov/
 node_modules/
 .next/
 out/
+web/node_modules/
+web/.next/
+web/out/
 
 # OS & editor artifacts
 .DS_Store
