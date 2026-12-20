@@ -161,6 +161,8 @@ TIER1_BACKBONE_SERIES: frozenset[str] = frozenset(
         "MKT:QQQ",
         "MKT:GLD",
         "MKT:BTC",
+        "MKT:ETHBTC",
+        "CFTC:TFF_FUT_133741",
         "CFTC:TFF_FUT_043602",
         "CFTC:TFF_FUT_13874A",
         "CFTC:TFF_FUT_097741",
@@ -346,6 +348,48 @@ FRED_SERIES_REGISTRY: dict[str, SeriesSpec] = {
 SERIES_REGISTRY: dict[str, SeriesSpec] = {
     spec.series_id: spec for spec in FRED_SERIES_REGISTRY.values()
 }
+
+
+SERIES_REGISTRY.update(
+    {
+        "MKT:BTC_USD": SeriesSpec(
+            series_id="MKT:BTC_USD",
+            source="MARKET",
+            raw_code="BTC-USD",
+            description="Coinbase native BTC/USD UTC daily close",
+            raw_unit=RawUnit.USD_PRICE,
+            canonical_unit=CanonicalUnit.USD_PRICE,
+            release_rule=ReleaseScheduleRule.CRYPTO_UTC_DAILY_CLOSE,
+        ),
+        "FX:USDTUSD": SeriesSpec(
+            series_id="FX:USDTUSD",
+            source="MARKET",
+            raw_code="USDT-USD",
+            description="Coinbase UTC daily close in USD per USDT",
+            raw_unit=RawUnit.RATIO,
+            canonical_unit=CanonicalUnit.RATIO,
+            release_rule=ReleaseScheduleRule.CRYPTO_UTC_DAILY_CLOSE,
+        ),
+        "MKT:ETHBTC": SeriesSpec(
+            series_id="MKT:ETHBTC",
+            source="MARKET",
+            raw_code="ETHBTC",
+            description="Native ETH/BTC UTC daily close",
+            raw_unit=RawUnit.RATIO,
+            canonical_unit=CanonicalUnit.RATIO,
+            release_rule=ReleaseScheduleRule.CRYPTO_UTC_DAILY_CLOSE,
+        ),
+        "CFTC:TFF_FUT_133741": SeriesSpec(
+            series_id="CFTC:TFF_FUT_133741",
+            source="CFTC",
+            raw_code="133741",
+            description="CME standard BTC futures leveraged funds",
+            raw_unit=RawUnit.CONTRACTS,
+            canonical_unit=CanonicalUnit.CONTRACTS,
+            release_rule=ReleaseScheduleRule.CFTC_FRIDAY_1530_ET,
+        ),
+    }
+)
 
 
 class LpplsProfileConfig(BaseModel):

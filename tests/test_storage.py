@@ -23,6 +23,8 @@ def test_schema_creates_all_six_tables(db: MacroFlowDB) -> None:
         "macro_theses",
         "mcp_audit_logs",
         "market_efficiency_metrics",
+        "crypto_venue_metrics",
+        "crypto_etf_daily_flows",
     }
     assert tables == expected
 

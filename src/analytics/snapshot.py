@@ -9,6 +9,7 @@ from datetime import datetime
 from pathlib import Path
 
 from src.analytics.bubble_criticality import evaluate_criticality_suite
+from src.analytics.crypto_mechanical.aggregator import snapshot as crypto_snapshot
 from src.analytics.fx_offshore import evaluate_fx_offshore
 from src.analytics.liquidity_plumbing import evaluate_liquidity_plumbing
 from src.analytics.models import (
@@ -123,7 +124,13 @@ def build_facts_payload(
     ]
 
     snapshot_id = _make_snapshot_id(as_of_utc, assets)
+    crypto = None
+    if {"crypto_venue_metrics", "crypto_etf_daily_flows"}.issubset(db.list_tables()):
+        result = crypto_snapshot(db, as_of_utc)
+        if result.available:
+            crypto = result
     payload = FactsPayload(
+        crypto_mechanical=crypto,
         snapshot_id=snapshot_id,
         as_of_timestamp=as_of_utc,
         plumbing_status=plumbing.plumbing_status,

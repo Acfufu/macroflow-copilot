@@ -22,7 +22,7 @@ from src.analytics.efficiency_suite.schemas import (
     EfficiencyTimeframeLiteral,
     OhlcvBar,
 )
-from src.config.series_registry import CanonicalUnit, RawUnit, ReleaseScheduleRule
+from src.config.series_registry import SERIES_REGISTRY, CanonicalUnit, RawUnit, ReleaseScheduleRule
 from src.config.settings import Settings
 from src.ingestion.base import (
     BaseIngestor,
@@ -294,6 +294,8 @@ class MarketPricesAdapter(BaseIngestor):
         start_date: date,
         end_date: date,
         now_utc: datetime,
+        *,
+        ethbtc: bool = False,
     ) -> list[RawSeriesRecord]:
         start_ms = int(
             datetime.combine(start_date, datetime.min.time(), tzinfo=UTC).timestamp() * 1000
@@ -308,7 +310,7 @@ class MarketPricesAdapter(BaseIngestor):
         payload = self.get_json(
             self.settings.binance_vision_base_url,
             params={
-                "symbol": "BTCUSDT",
+                "symbol": "ETHBTC" if ethbtc else "BTCUSDT",
                 "interval": "1d",
                 "startTime": start_ms,
                 "endTime": end_ms,
@@ -330,13 +332,20 @@ class MarketPricesAdapter(BaseIngestor):
             if close_dt_utc > now_utc:
                 continue
             obs_dt = datetime.fromtimestamp(open_time_ms / 1000.0, tz=UTC).date()
-            if obs_dt < start_date or obs_dt > end_date or obs_dt in seen_dates:
+            if (
+                obs_dt >= now_utc.date()
+                or obs_dt < start_date
+                or obs_dt > end_date
+                or obs_dt in seen_dates
+            ):
                 continue
             seen_dates.add(obs_dt)
-            close = _validate_positive_close(parse_optional_float(bar[4]), "BTC", obs_dt)
+            close = _validate_positive_close(
+                parse_optional_float(bar[4]), "ETHBTC" if ethbtc else "BTC", obs_dt
+            )
             records.append(
                 RawSeriesRecord(
-                    series_id="MKT:BTC",
+                    series_id="MKT:ETHBTC" if ethbtc else "MKT:BTC",
                     source="MARKET",
                     observation_date=obs_dt,
                     release_timestamp=compute_release_timestamp(
@@ -344,10 +353,13 @@ class MarketPricesAdapter(BaseIngestor):
                     ),
                     value=close,
                     metadata={
-                        "raw_unit": RawUnit.USD_PRICE.value,
-                        "canonical_unit": CanonicalUnit.USD_PRICE.value,
+                        "raw_unit": RawUnit.RATIO.value if ethbtc else RawUnit.USD_PRICE.value,
+                        "canonical_unit": CanonicalUnit.RATIO.value
+                        if ethbtc
+                        else CanonicalUnit.USD_PRICE.value,
                         "unit_multiplier": 1.0,
                         "provider": "binance_vision",
+                        **({} if ethbtc else {"quote_ccy": "USDT"}),
                         "endpoint": self.settings.binance_vision_base_url,
                         "calendar": "UTC_365_CALENDAR_DAYS",
                     },
@@ -362,8 +374,13 @@ class MarketPricesAdapter(BaseIngestor):
         start_date: date,
         end_date: date,
         now_utc: datetime,
+        *,
+        series_id: str = "MKT:BTC",
     ) -> list[RawSeriesRecord]:
-        url = f"{self.settings.coinbase_exchange_base_url}/products/BTC-USD/candles"
+        # The existing MKT:BTC fallback retains its original value and unit.
+        spec = SERIES_REGISTRY["MKT:BTC_USD" if series_id == "MKT:BTC" else series_id]
+        product = "ETH-BTC" if series_id == "MKT:ETHBTC" else spec.raw_code
+        url = f"{self.settings.coinbase_exchange_base_url}/products/{product}/candles"
         payload = self.get_json(
             url,
             params={
@@ -386,13 +403,18 @@ class MarketPricesAdapter(BaseIngestor):
             if close_dt_utc > now_utc:
                 continue
             obs_dt = datetime.fromtimestamp(open_ts, tz=UTC).date()
-            if obs_dt < start_date or obs_dt > end_date or obs_dt in seen_dates:
+            if (
+                obs_dt >= now_utc.date()
+                or obs_dt < start_date
+                or obs_dt > end_date
+                or obs_dt in seen_dates
+            ):
                 continue
             seen_dates.add(obs_dt)
-            close = _validate_positive_close(parse_optional_float(bar[4]), "BTC", obs_dt)
+            close = _validate_positive_close(parse_optional_float(bar[4]), product, obs_dt)
             records.append(
                 RawSeriesRecord(
-                    series_id="MKT:BTC",
+                    series_id=series_id,
                     source="MARKET",
                     observation_date=obs_dt,
                     release_timestamp=compute_release_timestamp(
@@ -400,8 +422,9 @@ class MarketPricesAdapter(BaseIngestor):
                     ),
                     value=close,
                     metadata={
-                        "raw_unit": RawUnit.USD_PRICE.value,
-                        "canonical_unit": CanonicalUnit.USD_PRICE.value,
+                        "raw_unit": spec.raw_unit.value,
+                        "canonical_unit": spec.canonical_unit.value,
+                        **({} if series_id == "MKT:ETHBTC" else {"quote_ccy": "USD"}),
                         "unit_multiplier": 1.0,
                         "provider": "coinbase",
                         "calendar": "UTC_365_CALENDAR_DAYS",
@@ -409,8 +432,46 @@ class MarketPricesAdapter(BaseIngestor):
                 )
             )
         if not records:
-            raise IngestionError("Coinbase returned no closed daily BTC candles")
+            raise IngestionError(f"Coinbase returned no closed daily {product} candles")
         return sorted(records, key=lambda r: r.observation_date)
+
+    def fetch_usd_daily(
+        self, series_id: str, start_date: date, end_date: date, *, now_utc: datetime | None = None
+    ) -> list[RawSeriesRecord]:
+        """Closed native Coinbase USD prices only, including historical FX."""
+        if series_id not in {"MKT:BTC_USD", "FX:USDTUSD"}:
+            raise ValueError("Unsupported Coinbase USD series")
+        now = now_utc or datetime.now(UTC)
+        if now.tzinfo is None:
+            raise ValueError("Expected aware cutoff")
+        now = now.astimezone(UTC)
+        end_date = min(end_date, now.date() - timedelta(days=1))
+        rows: list[RawSeriesRecord] = []
+        while start_date <= end_date:
+            last = min(start_date + timedelta(days=249), end_date)
+            rows.extend(self._fetch_btc_coinbase(start_date, last, now, series_id=series_id))
+            start_date = last + timedelta(days=1)
+        return rows
+
+    def fetch_ethbtc_daily(
+        self, start_date: date, end_date: date, *, now_utc: datetime | None = None
+    ) -> list[RawSeriesRecord]:
+        """Native pairs only. Bound each request to fit both upstream page sizes."""
+        now = now_utc or datetime.now(UTC)
+        if now.tzinfo is None:
+            raise ValueError("Expected aware cutoff")
+        now = now.astimezone(UTC)
+        end_date = min(end_date, now.date() - timedelta(days=1))
+        rows = []
+        while start_date <= end_date:
+            last = min(start_date + timedelta(days=249), end_date)
+            try:
+                chunk = self._fetch_btc_binance_vision(start_date, last, now, ethbtc=True)
+            except (IngestionError, RuntimeError, ValueError, httpx.HTTPError, TypeError):
+                chunk = self._fetch_btc_coinbase(start_date, last, now, series_id="MKT:ETHBTC")
+            rows.extend(chunk)
+            start_date = last + timedelta(days=1)
+        return rows
 
     def fetch_btc_daily(
         self,

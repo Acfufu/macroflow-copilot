@@ -13,6 +13,7 @@ from typing import Any
 import duckdb
 
 from src.config.series_registry import assert_allowed_net_liquidity_series
+from src.storage.crypto_models import CHAIN, DAY, Contract, Flow, UsdValuation, Venue
 from src.storage.models import (
     BsadfCriticalValueRecord,
     CriticalitySignalRecord,
@@ -39,6 +40,8 @@ ALLOWED_TABLES: frozenset[str] = frozenset(
         "macro_theses",
         "mcp_audit_logs",
         "market_efficiency_metrics",
+        "crypto_venue_metrics",
+        "crypto_etf_daily_flows",
     }
 )
 
@@ -116,7 +119,7 @@ class MacroFlowDB:
         self.close()
 
     def init_schema(self) -> None:
-        """Idempotently initialize core 6 tables and incremental RFC-001 schema."""
+        """Idempotently initialize core 6 tables and incremental mechanical schemas."""
         sql = SCHEMA_SQL_PATH.read_text(encoding="utf-8")
         self.conn.execute(sql)
         mech_sql = SCHEMA_MECHANICAL_FLOWS_SQL_PATH.read_text(encoding="utf-8")
@@ -753,7 +756,15 @@ class MacroFlowDB:
                 raise PublicationQuarantineError(f"PUBLICATION_QUARANTINE_REQUIRED {run_id}")
 
     def migrate_efficiency(self) -> None:
-        sql = Path(__file__).with_name("schema_efficiency_versions.sql").read_text(encoding="utf8")
+        self._migrate(
+            Path(__file__).with_name("schema_efficiency_versions.sql").read_text(encoding="utf8")
+        )
+
+    def migrate_crypto_mechanical(self) -> None:
+        sql = SCHEMA_MECHANICAL_FLOWS_SQL_PATH.read_text(encoding="utf8")
+        self._migrate(sql[sql.index("-- RFC-002:") :])
+
+    def _migrate(self, sql: str) -> None:
         # Compile the single canonical DDL in isolation before touching the target.
         with duckdb.connect(":memory:") as reference:
             reference.execute(sql)
@@ -891,3 +902,157 @@ class MacroFlowDB:
             if rows and rows[-1].observation_ts == due(symbol, timeframe, as_of_timestamp)
             else None
         )
+
+    def upsert_crypto_venue_metrics(self, records: Sequence[Venue]) -> None:
+        if records:
+            self.conn.executemany(
+                """
+                INSERT INTO crypto_venue_metrics BY NAME
+                SELECT ? AS venue, ? AS symbol, ? AS quote_ccy, ? AS observation_ts,
+                ? AS release_timestamp, ? AS spot_price, ? AS oi_usd, ? AS oi_btc,
+                ? AS funding_rate_interval, ? AS funding_interval_hours,
+                ? AS bid_depth_2pct_usd, ? AS ask_depth_2pct_usd, ? AS funding_rate_ann
+                ON CONFLICT DO NOTHING""",
+                [(*r.model_dump().values(), r.funding_rate_ann) for r in records],
+            )
+
+    def upsert_crypto_etf_daily_flows(self, records: Sequence[Flow]) -> None:
+        if records:
+            self.conn.executemany(
+                """
+                INSERT INTO crypto_etf_daily_flows
+                (ticker, observation_date, release_timestamp, net_flow_usd, aum_usd, provider)
+                VALUES (?,?,?,?,?,?) ON CONFLICT DO NOTHING""",
+                [tuple(r.model_dump().values()) for r in records],
+            )
+
+    def query_crypto_venue_metrics_pit(self, cutoff: datetime) -> list[Venue]:
+        t = ensure_utc_timestamp(cutoff)
+        cursor = self.conn.execute(
+            """
+            SELECT * EXCLUDE (ingested_at,funding_rate_ann) FROM crypto_venue_metrics
+            WHERE release_timestamp<=? AND observation_ts BETWEEN ? AND ?
+            QUALIFY row_number() OVER(PARTITION BY venue,symbol,quote_ccy,observation_ts
+                ORDER BY release_timestamp DESC)=1
+            ORDER BY observation_ts,venue,symbol,quote_ccy""",
+            [t, t - 31 * DAY, t],
+        )
+        names = [x[0] for x in cursor.description]
+        return [
+            Venue.model_validate(dict(zip(names, row, strict=True))) for row in cursor.fetchall()
+        ]
+
+    def query_crypto_etf_flows_pit(self, cutoff: datetime) -> list[Flow]:
+        t = ensure_utc_timestamp(cutoff)
+        cursor = self.conn.execute(
+            """
+            SELECT * EXCLUDE (ingested_at) FROM crypto_etf_daily_flows
+            WHERE release_timestamp<=? AND observation_date BETWEEN ? AND ?
+            QUALIFY row_number() OVER(PARTITION BY ticker,observation_date
+                 ORDER BY release_timestamp DESC)=1 ORDER BY observation_date,ticker""",
+            [t, t.date() - 60 * DAY, t.date()],
+        )
+        names = [x[0] for x in cursor.description]
+        return [
+            Flow.model_validate(dict(zip(names, row, strict=True))) for row in cursor.fetchall()
+        ]
+
+    def query_crypto_derivatives_pit(self, cutoff: datetime) -> list[RawSeriesRecord]:
+        t = ensure_utc_timestamp(cutoff)
+        rows = self.conn.execute(
+            """
+            WITH chains AS (
+              SELECT *, CAST(metadata->>'observation_ts' AS TIMESTAMPTZ) AS ts
+              FROM raw_series WHERE series_id=? AND release_timestamp<=?
+              AND observation_date BETWEEN ? AND ?)
+            SELECT observation_date,release_timestamp,value,metadata FROM chains
+            WHERE ts<=? AND ts<=release_timestamp
+            QUALIFY row_number() OVER (PARTITION BY ts ORDER BY release_timestamp DESC)=1
+            ORDER BY ts""",
+            [CHAIN, t, t.date() - DAY, t.date(), t],
+        ).fetchall()
+        return [
+            RawSeriesRecord(
+                series_id=CHAIN,
+                source="MARKET",
+                observation_date=d,
+                release_timestamp=r,
+                value=v,
+                metadata=json.loads(m),
+            )
+            for d, r, v, m in rows
+        ]
+
+    def query_crypto_carry_inputs_pit(self, cutoff: datetime) -> list[Contract]:
+        return self.query_crypto_valuations_pit(cutoff)[0]
+
+    def query_crypto_valuations_pit(
+        self, cutoff: datetime
+    ) -> tuple[list[Contract], dict[date, UsdValuation]]:
+        """Share one daily spot resolution between CME and CFTC, including days without CME."""
+        # Import lazily: the analytics package itself imports MacroFlowDB.
+        from src.analytics.crypto_mechanical.carry_basis_engine import resolve_usd_spot
+
+        t = ensure_utc_timestamp(cutoff)
+        start = t.date() - 45 * DAY
+
+        def daily(sid: str) -> dict[date, RawSeriesRecord]:
+            return {r.observation_date: r for r in self.query_pit(sid, t, start, t.date())}
+
+        native = daily("MKT:BTC_USD")
+        legacy = daily("MKT:BTC")
+        fx = daily("FX:USDTUSD")
+        spots = {
+            d: resolve_usd_spot(native.get(d), legacy.get(d), fx.get(d))
+            for d in native.keys() | legacy.keys()
+        }
+        # Each spot becomes usable only once both its price and any required FX are public.
+        releases = {}
+        for d, spot in spots.items():
+            audit = spot.spot_audit
+            if spot.spot_usd is not None and audit is not None:
+                releases[d] = max(
+                    audit.release_timestamp, audit.fx_release_timestamp or audit.release_timestamp
+                )
+        rows = self.conn.execute(
+            """
+            WITH available AS (
+              SELECT * FROM raw_series WHERE release_timestamp<=?
+              AND observation_date BETWEEN ? AND ?
+              AND regexp_full_match(series_id,'CME:BTC_FUT_[0-9]{6}')
+              QUALIFY row_number() OVER(PARTITION BY series_id,observation_date
+                  ORDER BY release_timestamp DESC)=1
+            ), spots AS (
+              SELECT unnest(?::DATE[]) AS observation_date, unnest(?::TIMESTAMPTZ[]) AS released
+            ), legs AS (
+              SELECT f.observation_date AS d, f.metadata->>'expiry_date' AS expiry,
+                f.value AS price, least(greatest(f.release_timestamp,s.released),
+                    (f.observation_date + INTERVAL '1 day') AT TIME ZONE 'UTC') AS known
+              FROM available f LEFT JOIN spots s USING(observation_date)
+              WHERE f.metadata->>'multiplier'='5' AND f.value IS NOT NULL
+            ), rates AS (
+              SELECT release_timestamp, value FROM raw_series
+              WHERE series_id='NYFED:SOFR' AND release_timestamp<=?
+              AND observation_date<=? AND value IS NOT NULL
+              QUALIFY row_number() OVER(PARTITION BY release_timestamp ORDER BY observation_date DESC)=1
+            )
+            SELECT d,expiry,price,r.value/100 FROM legs l
+            ASOF LEFT JOIN rates r ON l.known>=r.release_timestamp ORDER BY d,expiry
+            """,
+            [t, start, t.date(), list(releases), list(releases.values()), t, t.date()],
+        ).fetchall()
+        # Keep an unpriced current leg so it cannot be replaced by an older priced day.
+        contracts = []
+        for d, expiry, price, sofr in rows:
+            spot = spots.get(d, UsdValuation())
+            contracts.append(
+                Contract(
+                    day=d,
+                    expiry_date=expiry,
+                    price=price,
+                    sofr=sofr,
+                    spot=spot.spot_usd,
+                    spot_audit=spot.spot_audit,
+                )
+            )
+        return contracts, spots
