@@ -145,6 +145,8 @@ def test_migrate_twice_rollback(tmp_path, initial, monkeypatch):
             db.conn.execute(SCHEMA_SQL_PATH.read_text(encoding="utf8"))
         if initial == 7:
             db.init_schema()
+            # Preserve the pre-RFC-002 seven-table upgrade fixture.
+            db.conn.execute("DROP TABLE crypto_venue_metrics; DROP TABLE crypto_etf_daily_flows")
             db.conn.execute(
                 "insert into market_efficiency_metrics values ('BTC','1H',?,?,0,0,0,0,0,'TRANSITION')",
                 [T, T + H],

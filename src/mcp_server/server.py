@@ -86,6 +86,7 @@ from src.mcp_server.audit_logger import (  # noqa: E402
     current_scope,
     generate_trace_id,
 )
+from src.mcp_server.tools_crypto_mechanical import MAP, SNAP, execute_crypto, register_crypto_tools  # noqa: E402
 from src.mcp_server.tools_efficiency import (  # noqa: E402
     default_allowed_csv_roots,
     execute_audit_trading_journal_by_efficiency,
@@ -118,6 +119,8 @@ TOOL_NAMES: tuple[str, ...] = (
     "query_point_in_time",
     "get_market_efficiency_regime",
     "audit_trading_journal_by_efficiency",
+    SNAP,
+    MAP,
 )
 
 _PURE_DATE_RE = re.compile(r"^\d{4}-\d{2}-\d{2}$")
@@ -202,7 +205,9 @@ def _audited(method):
         token = current_scope.set(scope)
         try:
             return method(self, *args, **kwargs)
-        except Exception:
+        except Exception as exc:
+            if method.__name__ in (SNAP, MAP):
+                self._reject_crypto(method.__name__, scope, exc)
             self._record_rejection(method.__name__, scope)
             raise
         finally:
@@ -218,7 +223,15 @@ class _AuditedServer(MCPServer):
         scope = AuditScope(generate_trace_id())
         token = current_scope.set(scope)
         try:
+            if (
+                name == SNAP
+                and arguments.get("as_of_ts") is not None
+                and not isinstance(arguments["as_of_ts"], str)
+            ):
+                raise ValueError("INVALID_ARGUMENTS")
             fields = {
+                SNAP: {"as_of_ts"},
+                MAP: set(),
                 "get_market_efficiency_regime": {
                     "symbol",
                     "timeframe",
@@ -244,7 +257,9 @@ class _AuditedServer(MCPServer):
             if not scope.written:
                 raise RuntimeError("AUDIT_UNAVAILABLE")
             return result
-        except Exception:
+        except Exception as exc:
+            if name in (SNAP, MAP):
+                self.service._reject_crypto(name, scope, exc)
             try:
                 self.service._record_rejection(name, scope)
             except Exception:
@@ -280,25 +295,37 @@ class MacroFlowReadOnlyService:
             else default_allowed_csv_roots()
         )
 
-    def _record_rejection(self, name: str, scope: AuditScope) -> None:
+    def _reject_crypto(self, name: str, scope: AuditScope, exc: Exception) -> None:
+        code = "REQUEST_REJECTED"
+        # MCP wraps deliberate ToolError values with its own tool-name prefix.
+        for err in (exc, exc.__cause__):
+            if isinstance(err, ToolError) and str(err) in {
+                "CRYPTO_NOT_MIGRATED",
+                "REQUEST_REJECTED",
+            }:
+                code = str(err)
+                break
+        try:
+            self._record_rejection(name, scope, code)
+        except Exception:
+            raise ToolError(f"AUDIT_UNAVAILABLE {scope.trace}") from None
+        if not scope.written:
+            raise ToolError(f"AUDIT_UNAVAILABLE {scope.trace}") from None
+        raise ToolError(f"{code} {scope.trace}") from None
+
+    def _record_rejection(
+        self, name: str, scope: AuditScope, code: str = "REQUEST_REJECTED"
+    ) -> None:
         if scope.attempted:
             return
-        endpoints = {
-            "get_market_efficiency_regime",
-            "audit_trading_journal_by_efficiency",
-            "simulate_deleveraging_shock",
-            "calculate_position_size",
-            "run_cross_currency_basis",
-            "run_criticality_scan",
-            "query_point_in_time",
-        }
+        endpoints = TOOL_NAMES
         with self._open_request_db() as db:
             self.audit_logger.record_and_wrap(
                 db,
                 endpoint_type="TOOL",
                 endpoint_name=name if name in endpoints else "unknown_tool",
-                request_args={"status": "ERROR", "error_code": "REQUEST_REJECTED"},
-                data={"error": "REQUEST_REJECTED"},
+                request_args={"status": "ERROR", "error_code": code},
+                data={"error": code},
                 as_of_timestamp=datetime.now(UTC),
             )
 
@@ -956,6 +983,14 @@ class MacroFlowReadOnlyService:
             )
 
     @_audited
+    def get_btc_mechanical_snapshot(self, as_of_ts: str | None = None) -> McpResponseEnvelope:
+        return execute_crypto(self, SNAP, as_of_ts)
+
+    @_audited
+    def get_btc_liquidation_fragility_map(self) -> McpResponseEnvelope:
+        return execute_crypto(self, MAP)
+
+    @_audited
     def get_market_efficiency_regime(
         self,
         symbol: str,
@@ -1001,7 +1036,7 @@ def create_mcp_server(
     name: str = "macroflow-copilot",
     allowed_csv_roots: Sequence[Path] | None = None,
 ) -> tuple[MCPServer, MacroFlowReadOnlyService]:
-    """Build the strictly read-only MCPServer with exact 5 Resources and 7 Tools."""
+    """Build the strictly read-only MCPServer with exact 5 Resources and 9 Tools."""
     service = MacroFlowReadOnlyService(
         db_path=db_path,
         db=db,
@@ -1179,6 +1214,7 @@ def create_mcp_server(
     # ---- 2 Read-Only RFC-001 Efficiency Suite Tools ----
     register_efficiency_tools(mcp, service, READ_ONLY_TOOL_ANNOTATIONS)
 
+    register_crypto_tools(mcp, service, READ_ONLY_TOOL_ANNOTATIONS)
     return mcp, service
 
 

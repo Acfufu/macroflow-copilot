@@ -74,15 +74,15 @@ def _make_bars_from_closes(
 
 
 def test_incremental_schema_idempotent_and_pit_query(db: MacroFlowDB) -> None:
-    # Calling init_schema repeatedly must stay idempotent and expose all 7 tables.
+    # Calling init_schema repeatedly must stay idempotent and expose all 9 tables.
     db.init_schema()
     tables = set(db.list_tables())
     assert "market_efficiency_metrics" in tables
-    assert len(tables) == 7
+    assert len(tables) == 9
 
     db.migrate_efficiency()
     db.migrate_efficiency()
-    assert len(db.list_tables()) == 12
+    assert len(db.list_tables()) == 14
     assert db.query_market_efficiency_pit("SPY", "4H", as_of_timestamp=datetime.now(UTC)) == []
 
 

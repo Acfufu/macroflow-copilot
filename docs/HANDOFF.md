@@ -1,3 +1,18 @@
+# MacroFlow Copilot · RFC-002 离线交接
+
+**B01 已修复，等待只读增量复审。** 独立 Worktree 位于 `F:\交易\macroflow-rfc-002`，分支 `feat/rfc-002-crypto-mechanical`。基线与 HEAD 均为 `8b4879aaabf0881ed8423fe8b07f4d42d3df9687`（`main` / `v3.0-rfc001`）。按本轮指令未提交，保留未暂存改动与未跟踪新文件，不能仅检出 HEAD 复现。未合并、打标或推送。
+
+- [验收报告](reviews/RFC_002_ACCEPTANCE.md) 列出全部文件、测试命令和限制。[ADR](adr/ADR-RFC-002-001.md) 记录 D01–D10。[迁移 003](migrations/003_crypto_mechanical.sql) 只追加两表，未在真实数据库执行。
+- 两个离线 pytest 入口各 225 passed、1 deselected、306 warnings（与基线相同的 hmmlearn 依赖弃用警告）。既有 164 条，RFC-002 共 61 条，其中 B01 专项 17 条。Ruff 通过。两份受保护 SQL 无差异。
+- 独立 CLI 为 `src.analytics.crypto_mechanical.sync`，必须显式指定库路径。MCP 保持 5 个资源，现有 9 个只读工具。加密模块不进入宏观 HMM。物理故障域沿用 KI-04。
+- 单轮复审发现 B01。现优先使用 Coinbase 原生 MKT:BTC_USD，备选 MKT:BTC 必须有明确报价币。USDT 仅按同日 PIT 可见的 FX:USDTUSD 换算。原 MKT:BTC 数值及宏观输入保持不变。
+- carry_basis 和 etf_flow 新增可选 spot_usd 与 spot_audit。缺估值时记录 BTC_USD_SPOT:MISSING_FX_CONVERSION。CFTC 非周二或两期非 7 天时记录 CFTC:NON_TUESDAY_REPORT，rho_carry 留空。
+- 此前已做隔离实网抽样及 stdio 冒烟。B01 本轮只做离线验证，未访问真实库。新增 Coinbase 日线尚未实网复验。未提交，等待增量复审。
+
+---
+
+以下为 RFC-001 当时的交接原文。其待复审说明早于本次指定的已合并标签。
+
 # MacroFlow Copilot · RFC-001 交接
 
 ## 2026-12-20 当前状态
